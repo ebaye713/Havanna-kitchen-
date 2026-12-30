@@ -7,6 +7,7 @@ interface MediaImageProps {
   fallbackLabel: string;
   className?: string;
   tone?: 'dark' | 'light';
+  priority?: boolean;
 }
 
 export function MediaImage({
@@ -15,6 +16,7 @@ export function MediaImage({
   fallbackLabel,
   className = '',
   tone = 'dark',
+  priority = false,
 }: MediaImageProps) {
   const [failed, setFailed] = useState(false);
 
@@ -45,6 +47,9 @@ export function MediaImage({
     <img
       src={src}
       alt={alt}
+      loading={priority ? 'eager' : 'lazy'}
+      decoding={priority ? 'sync' : 'async'}
+      fetchPriority={priority ? 'high' : 'auto'}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={`object-cover ${className}`}

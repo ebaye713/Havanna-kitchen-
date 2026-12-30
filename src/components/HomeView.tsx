@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { ArrowRight, ChevronDown, Clock, MapPin, Star } from 'lucide-react';
 import {
   CATEGORIES,
@@ -12,10 +12,13 @@ import {
 } from '../data/sampleData';
 import { getTodayHours } from '../lib/format';
 import type { AppView, GalleryItem, MenuItem } from '../types';
-import { LocationMap } from './LocationMap';
 import { MealCard } from './MealCard';
 import { MediaImage } from './MediaImage';
 import { Reveal } from './Reveal';
+
+const LocationMap = lazy(() =>
+  import('./LocationMap').then((m) => ({ default: m.LocationMap }))
+);
 
 export interface PublicSiteSettings {
   businessName: string;
@@ -82,6 +85,7 @@ export function HomeView({
             fallbackLabel="Havanna's KITCHEN"
             className="animate-hero-zoom absolute inset-0 h-full w-full"
             tone="dark"
+            priority
           />
           <div
             aria-hidden="true"
@@ -429,15 +433,23 @@ export function HomeView({
             </p>
 
             <div className="mt-5">
-              <LocationMap
-                businessName={displayName}
-                addressLine={displayAddress}
-                city={displayCity}
-                stateName={displayState}
-                mapLat={liveSettings?.mapLat}
-                mapLng={liveSettings?.mapLng}
-                heightClass="h-[340px] sm:h-[400px]"
-              />
+              <Suspense
+                fallback={
+                  <div className="flex h-[340px] items-center justify-center rounded-lg border border-[#DDD2C2] bg-[#211D1A] text-sm text-[#D6C9B8]/80 sm:h-[400px]">
+                    Loading {displayCity} map…
+                  </div>
+                }
+              >
+                <LocationMap
+                  businessName={displayName}
+                  addressLine={displayAddress}
+                  city={displayCity}
+                  stateName={displayState}
+                  mapLat={liveSettings?.mapLat}
+                  mapLng={liveSettings?.mapLng}
+                  heightClass="h-[340px] sm:h-[400px]"
+                />
+              </Suspense>
             </div>
           </Reveal>
 

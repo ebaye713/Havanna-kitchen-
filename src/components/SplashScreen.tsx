@@ -15,8 +15,8 @@ export function SplashScreen() {
 
   useEffect(() => {
     if (phase !== 'show') return;
-    const t1 = window.setTimeout(() => setPhase('fade'), 550);
-    const t2 = window.setTimeout(() => setPhase('gone'), 900);
+    const t1 = window.setTimeout(() => setPhase('fade'), 260);
+    const t2 = window.setTimeout(() => setPhase('gone'), 500);
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(t2);

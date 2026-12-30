@@ -67,8 +67,22 @@ export function StaffLoginView({ onSuccess, onBackHome }: StaffLoginViewProps) {
         return;
       }
       onSuccess(user, null);
-    } catch {
-      setError('Google sign-in was cancelled or failed.');
+    } catch (err: unknown) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/unauthorized-domain') {
+        setError(
+          `Add "${window.location.hostname}" to Firebase Authentication Authorized domains to enable Google sign-in here.`
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setError('Sign-in popup was blocked by your browser. Allow popups for this site and try again.');
+      } else if (code === 'auth/popup-closed-by-user') {
+        setError('Google sign-in popup was closed before finishing.');
+      } else {
+        setError('Google sign-in was cancelled or failed.');
+      }
     } finally {
       setLoading(false);
     }

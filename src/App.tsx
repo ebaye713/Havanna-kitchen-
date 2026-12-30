@@ -1,33 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
-import { AdminPortal } from './components/AdminPortal';
-import { CartDrawer, type LivePaymentFlags } from './components/CartDrawer';
-import { DriverInviteView } from './components/DriverInviteView';
-import { DriverPortal } from './components/DriverPortal';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
 import { HomeView, type PublicSiteSettings } from './components/HomeView';
-import { Lightbox } from './components/Lightbox';
-import { MealDetailModal } from './components/MealDetailModal';
-import { MenuView } from './components/MenuView';
-import {
-  PWAInstallPrompt,
-  usePWAInstallState,
-} from './components/PWAInstallPrompt';
+import type { LivePaymentFlags } from './components/CartDrawer';
+import { usePWAInstallState } from './components/PWAInstallPrompt';
 import { SplashScreen } from './components/SplashScreen';
-import {
-  AboutView,
-  AccountView,
-  ContactView,
-  FaqView,
-  GalleryView,
-  ReservationsView,
-  ReviewsView,
-} from './components/SecondaryViews';
-import {
-  type SessionUser,
-  StaffLoginView,
-} from './components/StaffLoginView';
-import { logOutFirebase } from './lib/firebase';
+import type { SessionUser } from './components/StaffLoginView';
 import { buildCartKey } from './lib/format';
 import type {
   AppView,
@@ -37,6 +15,72 @@ import type {
   GalleryItem,
   MenuItem,
 } from './types';
+
+// Code-split secondary views, portals, modals, and heavy SDK wrappers for fast initial boot
+const AdminPortal = lazy(() =>
+  import('./components/AdminPortal').then((m) => ({ default: m.AdminPortal }))
+);
+const DriverPortal = lazy(() =>
+  import('./components/DriverPortal').then((m) => ({ default: m.DriverPortal }))
+);
+const DriverInviteView = lazy(() =>
+  import('./components/DriverInviteView').then((m) => ({ default: m.DriverInviteView }))
+);
+const StaffLoginView = lazy(() =>
+  import('./components/StaffLoginView').then((m) => ({ default: m.StaffLoginView }))
+);
+const MenuView = lazy(() =>
+  import('./components/MenuView').then((m) => ({ default: m.MenuView }))
+);
+const CartDrawer = lazy(() =>
+  import('./components/CartDrawer').then((m) => ({ default: m.CartDrawer }))
+);
+const MealDetailModal = lazy(() =>
+  import('./components/MealDetailModal').then((m) => ({ default: m.MealDetailModal }))
+);
+const Lightbox = lazy(() =>
+  import('./components/Lightbox').then((m) => ({ default: m.Lightbox }))
+);
+const PWAInstallPrompt = lazy(() =>
+  import('./components/PWAInstallPrompt').then((m) => ({ default: m.PWAInstallPrompt }))
+);
+const AboutView = lazy(() =>
+  import('./components/SecondaryViews').then((m) => ({ default: m.AboutView }))
+);
+const AccountView = lazy(() =>
+  import('./components/SecondaryViews').then((m) => ({ default: m.AccountView }))
+);
+const ContactView = lazy(() =>
+  import('./components/SecondaryViews').then((m) => ({ default: m.ContactView }))
+);
+const FaqView = lazy(() =>
+  import('./components/SecondaryViews').then((m) => ({ default: m.FaqView }))
+);
+const GalleryView = lazy(() =>
+  import('./components/SecondaryViews').then((m) => ({ default: m.GalleryView }))
+);
+const ReservationsView = lazy(() =>
+  import('./components/SecondaryViews').then((m) => ({ default: m.ReservationsView }))
+);
+const ReviewsView = lazy(() =>
+  import('./components/SecondaryViews').then((m) => ({ default: m.ReviewsView }))
+);
+
+function RouteLoader() {
+  return (
+    <div className="flex min-h-[45vh] items-center justify-center bg-[#F8F3EC] text-sm text-[#5C5147]">
+      Loading…
+    </div>
+  );
+}
+
+function PortalLoader() {
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-[#171412] text-sm text-[#D6C9B8]">
+      Loading portal…
+    </div>
+  );
+}
 
 type PortalRoute = 'public' | 'staff-login' | 'driver-invite' | 'admin' | 'driver';
 
@@ -282,6 +326,7 @@ export default function App() {
     setSessionUser(null);
     setStaffToken(null);
     try {
+      const { logOutFirebase } = await import('./lib/firebase');
       await logOutFirebase();
     } catch {
       // ignore
@@ -292,66 +337,80 @@ export default function App() {
   // Protected portal routing
   if (route === 'driver-invite') {
     return (
-      <DriverInviteView
-        onGoToLogin={() => navigatePath('/staff-login', 'staff-login')}
-        onBackHome={() => navigatePath('/', 'public')}
-      />
+      <Suspense fallback={<PortalLoader />}>
+        <DriverInviteView
+          onGoToLogin={() => navigatePath('/staff-login', 'staff-login')}
+          onBackHome={() => navigatePath('/', 'public')}
+        />
+      </Suspense>
     );
   }
 
   if (route === 'staff-login') {
     return (
-      <StaffLoginView
-        onSuccess={handleStaffAuthSuccess}
-        onBackHome={() => navigatePath('/', 'public')}
-      />
+      <Suspense fallback={<PortalLoader />}>
+        <StaffLoginView
+          onSuccess={handleStaffAuthSuccess}
+          onBackHome={() => navigatePath('/', 'public')}
+        />
+      </Suspense>
     );
   }
 
   if (route === 'admin') {
     if (sessionUser?.role === 'driver') {
       return (
-        <DriverPortal
-          user={sessionUser}
-          staffToken={staffToken}
-          onLogout={handlePortalLogout}
-        />
+        <Suspense fallback={<PortalLoader />}>
+          <DriverPortal
+            user={sessionUser}
+            staffToken={staffToken}
+            onLogout={handlePortalLogout}
+          />
+        </Suspense>
       );
     }
     if (!sessionUser || (sessionUser.role !== 'admin' && sessionUser.role !== 'staff')) {
       return (
-        <StaffLoginView
-          onSuccess={handleStaffAuthSuccess}
-          onBackHome={() => navigatePath('/', 'public')}
-        />
+        <Suspense fallback={<PortalLoader />}>
+          <StaffLoginView
+            onSuccess={handleStaffAuthSuccess}
+            onBackHome={() => navigatePath('/', 'public')}
+          />
+        </Suspense>
       );
     }
     return (
-      <AdminPortal
-        user={sessionUser}
-        staffToken={staffToken}
-        onLogout={handlePortalLogout}
-        onBackHome={() => navigatePath('/', 'public')}
-        onCatalogChanged={refreshPublicBootstrap}
-      />
+      <Suspense fallback={<PortalLoader />}>
+        <AdminPortal
+          user={sessionUser}
+          staffToken={staffToken}
+          onLogout={handlePortalLogout}
+          onBackHome={() => navigatePath('/', 'public')}
+          onCatalogChanged={refreshPublicBootstrap}
+        />
+      </Suspense>
     );
   }
 
   if (route === 'driver') {
     if (!sessionUser || sessionUser.role !== 'driver') {
       return (
-        <StaffLoginView
-          onSuccess={handleStaffAuthSuccess}
-          onBackHome={() => navigatePath('/', 'public')}
-        />
+        <Suspense fallback={<PortalLoader />}>
+          <StaffLoginView
+            onSuccess={handleStaffAuthSuccess}
+            onBackHome={() => navigatePath('/', 'public')}
+          />
+        </Suspense>
       );
     }
     return (
-      <DriverPortal
-        user={sessionUser}
-        staffToken={staffToken}
-        onLogout={handlePortalLogout}
-      />
+      <Suspense fallback={<PortalLoader />}>
+        <DriverPortal
+          user={sessionUser}
+          staffToken={staffToken}
+          onLogout={handlePortalLogout}
+        />
+      </Suspense>
     );
   }
 
@@ -392,62 +451,64 @@ export default function App() {
       />
 
       <main key={activeView} id="main-content" className="animate-page-in flex-1">
-        {activeView === 'home' && (
-          <HomeView
-            favourites={favourites}
-            liveSettings={liveSettings}
-            onNavigate={handleNavigate}
-            onSelectMeal={setSelectedMeal}
-            onQuickAdd={handleQuickAdd}
-            onToggleFavourite={handleToggleFavourite}
-            onOpenLightbox={setLightboxItem}
-          />
-        )}
+        <Suspense fallback={<RouteLoader />}>
+          {activeView === 'home' && (
+            <HomeView
+              favourites={favourites}
+              liveSettings={liveSettings}
+              onNavigate={handleNavigate}
+              onSelectMeal={setSelectedMeal}
+              onQuickAdd={handleQuickAdd}
+              onToggleFavourite={handleToggleFavourite}
+              onOpenLightbox={setLightboxItem}
+            />
+          )}
 
-        {activeView === 'menu' && (
-          <MenuView
-            initialFilter={menuFilter}
-            favourites={favourites}
-            onFilterChange={setMenuFilter}
-            onSelectMeal={setSelectedMeal}
-            onQuickAdd={handleQuickAdd}
-            onToggleFavourite={handleToggleFavourite}
-          />
-        )}
+          {activeView === 'menu' && (
+            <MenuView
+              initialFilter={menuFilter}
+              favourites={favourites}
+              onFilterChange={setMenuFilter}
+              onSelectMeal={setSelectedMeal}
+              onQuickAdd={handleQuickAdd}
+              onToggleFavourite={handleToggleFavourite}
+            />
+          )}
 
-        {(activeView === 'reservations-book' || activeView === 'reservations-status') && (
-          <ReservationsView
-            mode={activeView === 'reservations-book' ? 'book' : 'status'}
-            onSwitchMode={(m) =>
-              handleNavigate(m === 'book' ? 'reservations-book' : 'reservations-status')
-            }
-          />
-        )}
+          {(activeView === 'reservations-book' || activeView === 'reservations-status') && (
+            <ReservationsView
+              mode={activeView === 'reservations-book' ? 'book' : 'status'}
+              onSwitchMode={(m) =>
+                handleNavigate(m === 'book' ? 'reservations-book' : 'reservations-status')
+              }
+            />
+          )}
 
-        {activeView === 'about' && <AboutView onNavigate={handleNavigate} />}
-        {activeView === 'gallery' && <GalleryView onOpenLightbox={setLightboxItem} />}
-        {activeView === 'reviews' && <ReviewsView />}
-        {activeView === 'faq' && <FaqView />}
-        {activeView === 'contact' && <ContactView liveSettings={liveSettings} />}
+          {activeView === 'about' && <AboutView onNavigate={handleNavigate} />}
+          {activeView === 'gallery' && <GalleryView onOpenLightbox={setLightboxItem} />}
+          {activeView === 'reviews' && <ReviewsView />}
+          {activeView === 'faq' && <FaqView />}
+          {activeView === 'contact' && <ContactView liveSettings={liveSettings} />}
 
-        {activeView.startsWith('account-') && (
-          <AccountView
-            tab={
-              activeView.replace('account-', '') as
-                | 'orders'
-                | 'favourites'
-                | 'rewards'
-                | 'addresses'
-                | 'auth'
-            }
-            favourites={favourites}
-            onSelectTab={(t) => handleNavigate(`account-${t}` as AppView)}
-            onSelectMeal={setSelectedMeal}
-            onQuickAdd={handleQuickAdd}
-            onToggleFavourite={handleToggleFavourite}
-            onNavigate={handleNavigate}
-          />
-        )}
+          {activeView.startsWith('account-') && (
+            <AccountView
+              tab={
+                activeView.replace('account-', '') as
+                  | 'orders'
+                  | 'favourites'
+                  | 'rewards'
+                  | 'addresses'
+                  | 'auth'
+              }
+              favourites={favourites}
+              onSelectTab={(t) => handleNavigate(`account-${t}` as AppView)}
+              onSelectMeal={setSelectedMeal}
+              onQuickAdd={handleQuickAdd}
+              onToggleFavourite={handleToggleFavourite}
+              onNavigate={handleNavigate}
+            />
+          )}
+        </Suspense>
       </main>
 
       <Footer
@@ -457,42 +518,52 @@ export default function App() {
         onOpenInstall={() => setInstallPromptManual(true)}
       />
 
-      <MealDetailModal
-        item={selectedMeal}
-        isFavourite={selectedMeal ? favourites.includes(selectedMeal.id) : false}
-        onClose={() => setSelectedMeal(null)}
-        onToggleFavourite={handleToggleFavourite}
-        onAddToCart={handleAddToCart}
-      />
+      <Suspense fallback={null}>
+        {selectedMeal && (
+          <MealDetailModal
+            item={selectedMeal}
+            isFavourite={favourites.includes(selectedMeal.id)}
+            onClose={() => setSelectedMeal(null)}
+            onToggleFavourite={handleToggleFavourite}
+            onAddToCart={handleAddToCart}
+          />
+        )}
 
-      <CartDrawer
-        open={cartOpen}
-        items={cart}
-        liveZones={liveZones}
-        paymentFlags={paymentFlags}
-        onClose={() => setCartOpen(false)}
-        onUpdateQty={(key, delta) =>
-          setCart((prev) =>
-            prev
-              .map((line) => (line.cartKey === key ? { ...line, quantity: line.quantity + delta } : line))
-              .filter((line) => line.quantity > 0)
-          )
-        }
-        onRemoveItem={(key) => setCart((prev) => prev.filter((line) => line.cartKey !== key))}
-        onClearCart={() => setCart([])}
-      />
+        {cartOpen && (
+          <CartDrawer
+            open={cartOpen}
+            items={cart}
+            liveZones={liveZones}
+            paymentFlags={paymentFlags}
+            onClose={() => setCartOpen(false)}
+            onUpdateQty={(key, delta) =>
+              setCart((prev) =>
+                prev
+                  .map((line) => (line.cartKey === key ? { ...line, quantity: line.quantity + delta } : line))
+                  .filter((line) => line.quantity > 0)
+              )
+            }
+            onRemoveItem={(key) => setCart((prev) => prev.filter((line) => line.cartKey !== key))}
+            onClearCart={() => setCart([])}
+          />
+        )}
 
-      <Lightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
+        {lightboxItem && (
+          <Lightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
+        )}
 
-      <PWAInstallPrompt
-        suppressed={cartOpen || Boolean(selectedMeal) || Boolean(lightboxItem)}
-        forceOpen={installPromptManual}
-        onCloseForceOpen={() => setInstallPromptManual(false)}
-        isInstallable={pwa.isInstallable}
-        isInstalled={pwa.isInstalled}
-        isIOS={pwa.isIOS}
-        onInstall={pwa.triggerNativeInstall}
-      />
+        {!pwa.isInstalled && (
+          <PWAInstallPrompt
+            suppressed={cartOpen || Boolean(selectedMeal) || Boolean(lightboxItem)}
+            forceOpen={installPromptManual}
+            onCloseForceOpen={() => setInstallPromptManual(false)}
+            isInstallable={pwa.isInstallable}
+            isInstalled={pwa.isInstalled}
+            isIOS={pwa.isIOS}
+            onInstall={pwa.triggerNativeInstall}
+          />
+        )}
+      </Suspense>
 
       {toast && (
         <div

@@ -16,7 +16,15 @@ console.error = (...args: unknown[]) => {
   }
 };
 
-// Register service worker for full-screen installable PWA, offline fallback & Web Push
-void registerServiceWorker();
+// Defer service worker registration until after first load so boot stays instant
+if (typeof window !== 'undefined') {
+  window.addEventListener(
+    'load',
+    () => {
+      void registerServiceWorker();
+    },
+    { once: true }
+  );
+}
 
 createRoot(document.getElementById('root')!).render(<App />);

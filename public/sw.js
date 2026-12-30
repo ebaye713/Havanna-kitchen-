@@ -1,4 +1,4 @@
-const CACHE_NAME = 'havannas-kitchen-v1';
+const CACHE_NAME = 'havannas-kitchen-v2';
 const STATIC_ASSETS = [
   '/',
   '/offline.html',
@@ -34,8 +34,14 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Never cache API calls, streams, or payment callbacks
-  if (url.pathname.startsWith('/api/')) return;
+  // Never cache API calls, streams, Firebase Auth helper routes, or payment callbacks
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/__/auth/') ||
+    url.pathname.startsWith('/__/firebase/')
+  ) {
+    return;
+  }
 
   // Navigation requests: network-first with offline fallback page
   if (request.mode === 'navigate') {

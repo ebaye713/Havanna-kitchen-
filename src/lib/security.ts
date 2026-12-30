@@ -1,9 +1,18 @@
 import crypto from 'crypto';
 
 const EPHEMERAL_FALLBACK = crypto.randomBytes(32).toString('hex');
+let warnedMissingSecret = false;
 
 function getSessionSecret(): string {
-  return process.env['SESSION_SECRET'] || EPHEMERAL_FALLBACK;
+  const secret = process.env['SESSION_SECRET']?.trim();
+  if (secret) return secret;
+  if (process.env['VERCEL'] && !warnedMissingSecret) {
+    warnedMissingSecret = true;
+    console.warn(
+      'SESSION_SECRET is not set on Vercel; staff/driver login tokens will not persist across cold starts.'
+    );
+  }
+  return EPHEMERAL_FALLBACK;
 }
 
 export type AppRole = 'customer' | 'staff' | 'driver' | 'admin';
