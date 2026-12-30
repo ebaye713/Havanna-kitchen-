@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "Havanna's KITCHEN",
+  "short_name": "Havanna's",
+  "description": "Order authentic meals for delivery or pickup and reserve your table at Havanna's KITCHEN in Ikom, Cross River State, Nigeria.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "fullscreen"],
+  "orientation": "portrait-primary",
+  "theme_color": "#171412",
+  "background_color": "#171412",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

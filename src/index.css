@@ -1,0 +1,288 @@
+@import "tailwindcss";
+
+@theme {
+  --color-charcoal: #171412;
+  --color-charcoal-soft: #211d1a;
+  --color-charcoal-elevated: #2a2521;
+  --color-charcoal-border: #362f29;
+
+  --color-cream: #f8f3ec;
+  --color-cream-muted: #efe7da;
+  --color-cream-border: #ddd2c2;
+
+  --color-burnt: #c2521f;
+  --color-burnt-hover: #a64317;
+  --color-gold: #c49a45;
+  --color-gold-soft: #d9b86c;
+
+  --color-ink: #171412;
+  --color-ink-muted: #5c5147;
+  --color-sand-text: #d6c9b8;
+
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    background-color: var(--color-cream);
+    color: var(--color-ink);
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    &:focus-visible {
+      outline: 2px solid var(--color-gold);
+      outline-offset: 2px;
+    }
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Hide scrollbars on horizontal category swipe row while keeping scrollability */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes modalIn {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes drawerInRight {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes drawerInLeft {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes sheetInUp {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pageViewIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes splashFadeOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
+@keyframes statusPop {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.7;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.animate-modal-in {
+  animation: modalIn 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-drawer-right {
+  animation: drawerInRight 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-drawer-left {
+  animation: drawerInLeft 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-sheet-up {
+  animation: sheetInUp 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-fade-in {
+  animation: fadeIn 180ms ease-out both;
+}
+
+.animate-page-in {
+  animation: pageViewIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-splash-out {
+  animation: splashFadeOut 320ms ease-out forwards;
+}
+
+.animate-status-pop {
+  animation: statusPop 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes heroZoom {
+  from {
+    transform: scale(1.06);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes heroRise {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes goldRuleDraw {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.animate-hero-zoom {
+  animation: heroZoom 9s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform;
+}
+
+.animate-hero-rise-1 {
+  animation: heroRise 480ms cubic-bezier(0.16, 1, 0.3, 1) 40ms both;
+}
+
+.animate-hero-rise-2 {
+  animation: heroRise 560ms cubic-bezier(0.16, 1, 0.3, 1) 120ms both;
+}
+
+.animate-hero-rise-3 {
+  animation: heroRise 560ms cubic-bezier(0.16, 1, 0.3, 1) 210ms both;
+}
+
+.animate-hero-rise-4 {
+  animation: heroRise 560ms cubic-bezier(0.16, 1, 0.3, 1) 300ms both;
+}
+
+.animate-gold-rule {
+  transform-origin: left center;
+  animation: goldRuleDraw 650ms cubic-bezier(0.16, 1, 0.3, 1) 180ms both;
+}
+
+.reveal-up {
+  opacity: 0;
+  transform: translateY(18px);
+  transition:
+    opacity 520ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 520ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
+.reveal-up.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.card-elevate {
+  transition:
+    transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.card-elevate:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 14px 28px -18px rgba(23, 20, 18, 0.35);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-modal-in,
+  .animate-drawer-right,
+  .animate-drawer-left,
+  .animate-sheet-up,
+  .animate-fade-in,
+  .animate-page-in,
+  .animate-splash-out,
+  .animate-status-pop,
+  .animate-hero-zoom,
+  .animate-hero-rise-1,
+  .animate-hero-rise-2,
+  .animate-hero-rise-3,
+  .animate-hero-rise-4,
+  .animate-gold-rule {
+    animation: none !important;
+    transition: none !important;
+  }
+  .reveal-up {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+  .card-elevate:hover {
+    transform: none !important;
+  }
+}
