@@ -37,6 +37,12 @@ interface AdminOrderRow {
   cashCollectedKobo: number | null;
   cashHandoverConfirmedAt: string | null;
   createdAt: string;
+  items?: Array<{
+    name: string;
+    quantity: number;
+    lineTotalKobo: number;
+    specialInstructions?: string | null;
+  }>;
 }
 
 interface AdminDriver {
@@ -637,12 +643,12 @@ export function AdminPortal({
               </button>
             </div>
             <p className="mt-1 text-xs text-[#5C5147]">
-              Online Paystack orders remain hidden from the kitchen until verified paid (Phase 3 wires live checkout &amp; webhooks).
+              Online Paystack orders remain hidden from the kitchen until verified paid via Paystack API or signed webhook.
             </p>
 
             {orders.length === 0 ? (
               <div className="mt-6 rounded-lg border border-[#DDD2C2] bg-[#FBF8F3] p-10 text-center text-sm text-[#5C5147]">
-                No kitchen orders yet. Live Paystack, Cash on Delivery, and Pay on Pickup orders arrive here in Phase 3.
+                No kitchen orders yet. Paid Paystack, Cash on Delivery, and Pay on Pickup orders appear here automatically.
               </div>
             ) : (
               <div className="mt-6 space-y-4">
@@ -693,6 +699,29 @@ export function AdminPortal({
                         {formatNaira(o.totalKobo)}
                       </div>
                     </div>
+
+                    {o.items && o.items.length > 0 && (
+                      <ul className="mt-3 space-y-1 border-t border-[#EAE0D2] pt-3 text-xs text-[#5C5147]">
+                        {o.items.map((item, idx) => (
+                          <li key={idx} className="flex items-start justify-between gap-3">
+                            <span>
+                              <strong className="font-semibold text-[#171412]">
+                                {item.quantity}×
+                              </strong>{' '}
+                              {item.name}
+                              {item.specialInstructions ? (
+                                <span className="ml-1 italic text-[#7B6E61]">
+                                  ({item.specialInstructions})
+                                </span>
+                              ) : null}
+                            </span>
+                            <span className="tabular-nums shrink-0">
+                              {formatNaira(item.lineTotalKobo)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
 
                     <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#EAE0D2] pt-3">
                       <select

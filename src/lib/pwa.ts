@@ -16,8 +16,29 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
     return null;
   }
+  // Never run the caching service worker during Vite dev server mode —
+  // stale SW caches break dynamic module imports and dep hash reloads.
+  if (import.meta.env.DEV) {
+    try {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+      if ('caches' in window) {
+        const keys = await window.caches.keys();
+        await Promise.all(
+          keys
+            .filter((k) => k.startsWith('havannas-kitchen-'))
+            .map((k) => window.caches.delete(k))
+        );
+      }
+    } catch {
+      // ignore cleanup failures
+    }
+    return null;
+  }
   try {
-    return await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    void reg.update().catch(() => {});
+    return reg;
   } catch {
     return null;
   }

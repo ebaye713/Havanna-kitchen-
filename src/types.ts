@@ -134,6 +134,7 @@ export interface CartModifierSelection {
 export interface CartItem {
   cartKey: string;
   menuItemId: string;
+  slug?: string;
   name: string;
   imageUrl?: string;
   unitPriceKobo: number;

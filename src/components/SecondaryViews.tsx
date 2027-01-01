@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Clock,
   Heart,
+  Loader2,
   Mail,
   MapPin,
   Phone,
@@ -18,6 +19,7 @@ import {
   SAMPLE_REVIEWS,
   SITE_SETTINGS,
 } from '../data/sampleData';
+import { formatNaira, formatOrderStatus } from '../lib/format';
 import type { AppView, GalleryItem, MenuItem } from '../types';
 import { LocationMap } from './LocationMap';
 import type { PublicSiteSettings } from './HomeView';
@@ -677,22 +679,21 @@ export function AccountView({
               ))}
             </div>
           )
+        ) : tab === 'orders' ? (
+          <GuestOrderTracker onNavigate={onNavigate} />
         ) : (
           <div className="max-w-xl rounded-lg border border-[#DDD2C2] bg-[#FBF8F3] p-6 sm:p-8">
             <h2 className="font-display text-2xl font-semibold text-[#171412]">
-              {tab === 'orders' && 'Order History & Live Tracking'}
               {tab === 'rewards' && 'Loyalty Points & Referrals'}
               {tab === 'addresses' && 'Saved Delivery Addresses'}
               {tab === 'auth' && 'Sign In & Customer Accounts'}
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-[#5C5147]">
               {tab === 'auth'
-                ? 'Secure authentication and role-based access (customer / staff / admin) with Row-Level Security will be provisioned in Phase 2 once you choose Cloud SQL or share your Supabase keys.'
-                : tab === 'orders'
-                  ? 'Signed-in order history and guest tracking by order code + phone arrive in Phase 3.'
-                  : tab === 'rewards'
-                    ? 'Server-calculated loyalty points, reward redemptions, and referral bonuses arrive in Phase 5.'
-                    : 'Saved delivery addresses linked to Ikom delivery zones arrive in Phase 5.'}
+                ? 'Customer accounts and saved profiles are supported via Google Sign-In. Staff and drivers sign in through the Staff Portal link in the footer.'
+                : tab === 'rewards'
+                  ? 'Server-calculated loyalty points, reward redemptions, and referral bonuses are coming in a future update.'
+                  : 'Saved delivery addresses linked to Ikom delivery zones are coming in a future update.'}
             </p>
             <button
               type="button"
@@ -707,3 +708,232 @@ export function AccountView({
     </section>
   );
 }
+
+interface TrackedOrder {
+  orderCode: string;
+  fulfillment: string;
+  status: string;
+  paymentMethod: string;
+  paymentStatus: string;
+  refundStatus: string;
+  subtotalKobo: number;
+  deliveryFeeKobo: number;
+  discountKobo: number;
+  taxKobo: number;
+  totalKobo: number;
+  canRetryPayment: boolean;
+  items: Array<{ name: string; quantity: number; lineTotalKobo: number }>;
+}
+
+function GuestOrderTracker({ onNavigate }: { onNavigate: (v: AppView, f?: string) => void }) {
+  const [orderCode, setOrderCode] = useState('');
+  const [phone, setPhone] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [order, setOrder] = useState<TrackedOrder | null>(null);
+
+  const handleLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setOrder(null);
+    if (!orderCode.trim() || !phone.trim()) {
+      setError('Enter both your order code and phone number.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await fetch('/api/orders/track', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderCode: orderCode.trim(), phone: phone.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || 'No matching order found.');
+        return;
+      }
+      setOrder(data.order);
+    } catch {
+      setError('Network error while checking your order.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRetryPayment = async () => {
+    if (!order) return;
+    setRetrying(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/payments/paystack/retry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderCode: order.orderCode, phone: phone.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || 'Unable to restart Paystack payment.');
+        return;
+      }
+      if (data.payment?.authorizationUrl) {
+        window.location.assign(data.payment.authorizationUrl);
+        return;
+      }
+      if (data.alreadyPaid && data.order) {
+        setOrder((prev) => (prev ? { ...prev, ...data.order } : prev));
+      }
+    } catch {
+      setError('Network error while restarting payment.');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  return (
+    <div className="max-w-xl space-y-6">
+      <div className="rounded-lg border border-[#DDD2C2] bg-[#FBF8F3] p-6 sm:p-8">
+        <h2 className="font-display text-2xl font-semibold text-[#171412]">
+          Track Your Order
+        </h2>
+        <p className="mt-1 text-sm text-[#5C5147]">
+          Enter your order code and the phone number used at checkout.
+        </p>
+
+        <form onSubmit={handleLookup} className="mt-5 space-y-4">
+          <div>
+            <label htmlFor="track-code" className="block text-sm font-medium text-[#171412]">
+              Order code *
+            </label>
+            <input
+              id="track-code"
+              type="text"
+              value={orderCode}
+              onChange={(e) => setOrderCode(e.target.value.toUpperCase())}
+              placeholder="HK-..."
+              className="mt-1 min-h-[44px] w-full rounded-md border border-[#DDD2C2] bg-[#F8F3EC] px-3 text-sm uppercase"
+            />
+          </div>
+          <div>
+            <label htmlFor="track-phone" className="block text-sm font-medium text-[#171412]">
+              Phone number *
+            </label>
+            <input
+              id="track-phone"
+              type="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="+234 ..."
+              className="mt-1 min-h-[44px] w-full rounded-md border border-[#DDD2C2] bg-[#F8F3EC] px-3 text-sm"
+            />
+          </div>
+
+          {error && (
+            <p
+              role="alert"
+              className="rounded-md border border-[#C2521F]/40 bg-[#C2521F]/10 px-3 py-2 text-xs font-medium text-[#8B2E08]"
+            >
+              {error}
+            </p>
+          )}
+
+          <div className="flex flex-wrap gap-3">
+            <button
+              type="submit"
+              disabled={loading}
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-md bg-[#C2521F] px-6 text-sm font-semibold text-[#F8F3EC] hover:bg-[#A64317] disabled:opacity-60"
+            >
+              {loading && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+              Check Status
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('menu', 'all')}
+              className="min-h-[44px] rounded-md border border-[#DDD2C2] bg-[#F8F3EC] px-5 text-sm font-medium text-[#171412] hover:bg-[#EFE7DA]"
+            >
+              Browse Menu
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {order && (
+        <div className="rounded-lg border border-[#DDD2C2] bg-[#FBF8F3] p-6">
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#EAE0D2] pb-3">
+            <div>
+              <p className="text-xs text-[#5C5147]">Order code</p>
+              <p className="tabular-nums text-lg font-semibold text-[#171412]">
+                {order.orderCode}
+              </p>
+            </div>
+            <span className="rounded-md bg-[#EFE7DA] px-3 py-1 text-xs font-semibold text-[#171412]">
+              {formatOrderStatus(order.status)}
+            </span>
+          </div>
+
+          <dl className="mt-4 space-y-2 text-sm">
+            <div className="flex justify-between">
+              <dt className="text-[#5C5147]">Fulfillment</dt>
+              <dd className="capitalize">{order.fulfillment}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-[#5C5147]">Payment method</dt>
+              <dd className="uppercase">{order.paymentMethod.replace(/_/g, ' ')}</dd>
+            </div>
+            <div className="flex justify-between">
+              <dt className="text-[#5C5147]">Payment status</dt>
+              <dd className="font-medium capitalize">{order.paymentStatus}</dd>
+            </div>
+            {order.refundStatus !== 'none' && (
+              <div className="flex justify-between">
+                <dt className="text-[#5C5147]">Refund</dt>
+                <dd className="font-medium capitalize text-[#9A5B13]">
+                  {order.refundStatus}
+                </dd>
+              </div>
+            )}
+          </dl>
+
+          {order.items.length > 0 && (
+            <ul className="mt-4 space-y-1.5 border-t border-[#EAE0D2] pt-3 text-sm">
+              {order.items.map((item, idx) => (
+                <li key={idx} className="flex justify-between gap-3">
+                  <span>
+                    <strong className="font-semibold">{item.quantity}×</strong> {item.name}
+                  </span>
+                  <span className="tabular-nums shrink-0 text-[#5C5147]">
+                    {formatNaira(item.lineTotalKobo)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="mt-4 flex justify-between border-t border-[#EAE0D2] pt-3 text-base font-semibold">
+            <span>Total</span>
+            <span className="tabular-nums">{formatNaira(order.totalKobo)}</span>
+          </div>
+
+          {order.canRetryPayment && (
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={handleRetryPayment}
+              className="mt-4 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-md bg-[#C2521F] text-sm font-semibold text-[#F8F3EC] hover:bg-[#A64317] disabled:opacity-60"
+            >
+              {retrying ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Opening Paystack…
+                </>
+              ) : (
+                'Retry Paystack Payment'
+              )}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+

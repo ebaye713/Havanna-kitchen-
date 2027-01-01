@@ -1,4 +1,4 @@
-const CACHE_NAME = 'havannas-kitchen-v2';
+const CACHE_NAME = 'havannas-kitchen-v3';
 const STATIC_ASSETS = [
   '/',
   '/offline.html',
@@ -34,11 +34,21 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  // Never cache API calls, streams, Firebase Auth helper routes, or payment callbacks
+  // Never intercept API calls, auth helpers, or Vite dev/module requests
   if (
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/__/auth/') ||
-    url.pathname.startsWith('/__/firebase/')
+    url.pathname.startsWith('/__/firebase/') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/') ||
+    url.pathname.startsWith('/@vite/') ||
+    url.pathname.startsWith('/@id/') ||
+    url.pathname.startsWith('/@fs/') ||
+    url.pathname === '/@react-refresh' ||
+    url.pathname.endsWith('.ts') ||
+    url.pathname.endsWith('.tsx') ||
+    url.searchParams.has('v') ||
+    url.searchParams.has('t')
   ) {
     return;
   }
@@ -69,7 +79,7 @@ self.addEventListener('fetch', (event) => {
             }
             return response;
           })
-          .catch(() => cached);
+          .catch(() => cached || Response.error());
         return cached || fetched;
       })
     );

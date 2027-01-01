@@ -24,3 +24,20 @@ export function buildCartKey(
   const sorted = [...optionIds].sort().join(',');
   return `${menuItemId}__${sorted}__${instructions.trim().toLowerCase()}`;
 }
+
+const ORDER_STATUS_LABELS: Record<string, string> = {
+  awaiting_payment: 'Awaiting payment',
+  pending_kitchen: 'Received · awaiting kitchen',
+  accepted: 'Accepted by kitchen',
+  preparing: 'Preparing',
+  ready: 'Ready',
+  out_for_delivery: 'Out for delivery',
+  completed: 'Completed',
+  rejected: 'Rejected',
+  cancelled: 'Cancelled',
+};
+
+export function formatOrderStatus(status: string): string {
+  return ORDER_STATUS_LABELS[status] ?? status.replace(/_/g, ' ');
+}
+

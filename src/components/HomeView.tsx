@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react';
+import { Component, useState, type ReactNode } from 'react';
 import { ArrowRight, ChevronDown, Clock, MapPin, Star } from 'lucide-react';
 import {
   CATEGORIES,
@@ -12,13 +12,41 @@ import {
 } from '../data/sampleData';
 import { getTodayHours } from '../lib/format';
 import type { AppView, GalleryItem, MenuItem } from '../types';
+import { LocationMap } from './LocationMap';
 import { MealCard } from './MealCard';
 import { MediaImage } from './MediaImage';
 import { Reveal } from './Reveal';
 
-const LocationMap = lazy(() =>
-  import('./LocationMap').then((m) => ({ default: m.LocationMap }))
-);
+class MapErrorBoundary extends Component<
+  { fallbackUrl: string; city: string; children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex h-[340px] flex-col items-center justify-center rounded-lg border border-[#DDD2C2] bg-[#211D1A] px-6 text-center text-sm text-[#D6C9B8] sm:h-[400px]">
+          <MapPin className="mb-3 h-7 w-7 text-[#C49A45]" aria-hidden="true" />
+          <p>Unable to load the interactive {this.props.city} map right now.</p>
+          <a
+            href={this.props.fallbackUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mt-3 rounded-md border border-[#C49A45]/60 px-4 py-2 text-xs font-semibold text-[#D9B86C] hover:bg-[#2A2521]"
+          >
+            Open in Google Maps
+          </a>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export interface PublicSiteSettings {
   businessName: string;
@@ -286,7 +314,7 @@ export function HomeView({
             {
               num: '02',
               title: 'Verified checkout & delivery',
-              desc: 'Guest checkout makes ordering quick, with pickup or delivery across configured Ikom zones and Paystack verification arriving in Phase 3.',
+              desc: 'Guest checkout makes ordering quick, with pickup or delivery across configured Ikom zones, Cash on Delivery, and server-verified Paystack payments.',
             },
             {
               num: '03',
@@ -433,12 +461,14 @@ export function HomeView({
             </p>
 
             <div className="mt-5">
-              <Suspense
-                fallback={
-                  <div className="flex h-[340px] items-center justify-center rounded-lg border border-[#DDD2C2] bg-[#211D1A] text-sm text-[#D6C9B8]/80 sm:h-[400px]">
-                    Loading {displayCity} map…
-                  </div>
-                }
+              <MapErrorBoundary
+                city={displayCity}
+                fallbackUrl={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                  typeof liveSettings?.mapLat === 'number' &&
+                    typeof liveSettings?.mapLng === 'number'
+                    ? `${liveSettings.mapLat},${liveSettings.mapLng}`
+                    : `${displayCity}, ${displayState}, Nigeria`
+                )}`}
               >
                 <LocationMap
                   businessName={displayName}
@@ -449,7 +479,7 @@ export function HomeView({
                   mapLng={liveSettings?.mapLng}
                   heightClass="h-[340px] sm:h-[400px]"
                 />
-              </Suspense>
+              </MapErrorBoundary>
             </div>
           </Reveal>
 

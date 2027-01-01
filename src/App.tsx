@@ -44,6 +44,9 @@ const Lightbox = lazy(() =>
 const PWAInstallPrompt = lazy(() =>
   import('./components/PWAInstallPrompt').then((m) => ({ default: m.PWAInstallPrompt }))
 );
+const PaymentReturnModal = lazy(() =>
+  import('./components/PaymentReturnModal').then((m) => ({ default: m.PaymentReturnModal }))
+);
 const AboutView = lazy(() =>
   import('./components/SecondaryViews').then((m) => ({ default: m.AboutView }))
 );
@@ -136,6 +139,21 @@ export default function App() {
     readStorage<string[]>(FAV_STORAGE_KEY, [])
   );
   const [toast, setToast] = useState<string | null>(null);
+  const [paymentReturn, setPaymentReturn] = useState<{
+    reference: string;
+    orderHint: string | null;
+  } | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const ref = params.get('reference') || params.get('trxref');
+      if (params.get('payment') === 'verify' && ref) {
+        return { reference: ref, orderHint: params.get('order') };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
 
   const navigatePath = useCallback((path: string, nextRoute: PortalRoute) => {
     if (window.location.pathname !== path) {
@@ -270,6 +288,7 @@ export default function App() {
           {
             cartKey: key,
             menuItemId: item.id,
+            slug: item.slug,
             name: item.name,
             imageUrl: item.imageUrl,
             unitPriceKobo: item.priceKobo,
@@ -552,9 +571,35 @@ export default function App() {
           <Lightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
         )}
 
+        {paymentReturn && (
+          <PaymentReturnModal
+            reference={paymentReturn.reference}
+            orderHint={paymentReturn.orderHint}
+            onPaid={() => setCart([])}
+            onClose={() => {
+              setPaymentReturn(null);
+              try {
+                const url = new URL(window.location.href);
+                url.searchParams.delete('payment');
+                url.searchParams.delete('reference');
+                url.searchParams.delete('trxref');
+                url.searchParams.delete('order');
+                window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+              } catch {
+                // ignore
+              }
+            }}
+          />
+        )}
+
         {!pwa.isInstalled && (
           <PWAInstallPrompt
-            suppressed={cartOpen || Boolean(selectedMeal) || Boolean(lightboxItem)}
+            suppressed={
+              cartOpen ||
+              Boolean(selectedMeal) ||
+              Boolean(lightboxItem) ||
+              Boolean(paymentReturn)
+            }
             forceOpen={installPromptManual}
             onCloseForceOpen={() => setInstallPromptManual(false)}
             isInstallable={pwa.isInstallable}

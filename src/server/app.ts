@@ -12,6 +12,8 @@ import {
   operatingHours,
   orderItems,
   orders,
+  paymentEvents,
+  promoCodes,
   pushSubscriptions,
   reservations,
   siteSettings,
@@ -19,9 +21,20 @@ import {
 } from '../db/schema.ts';
 import { sendDriverInviteEmail } from '../lib/email.ts';
 import {
+  SERVER_MODIFIER_DELTAS_KOBO,
+  generateOrderCode,
+  generatePaystackReference,
+  getPaystackSecretKey,
+  initializePaystackTransaction,
+  normalizePhoneDigits,
+  verifyPaystackSignature,
+  verifyPaystackTransaction,
+} from '../lib/paystack.ts';
+import {
   getVapidPublicKey,
   notifyDriver,
   notifyOrderCustomer,
+  notifyStaffAndAdmin,
 } from '../lib/push.ts';
 import {
   type AuthRequest,
@@ -45,13 +58,17 @@ export const IS_VERCEL = Boolean(process.env['VERCEL']);
 export const app = express();
 app.set('trust proxy', 1);
 
-// Preserve raw body for Paystack HMAC-SHA512 webhook verification in Phase 3
+// Preserve exact raw body bytes for Paystack HMAC-SHA512 webhook signature verification
+// (Works on both local Express and Vercel serverless with api.bodyParser = false)
 app.use(
   express.json({
     limit: '1mb',
     verify: (req: Request & { rawBody?: Buffer }, _res, buf) => {
-      if (req.originalUrl?.startsWith('/api/webhooks/paystack')) {
-        req.rawBody = buf;
+      if (
+        req.originalUrl?.startsWith('/api/webhooks/paystack') ||
+        req.path?.startsWith('/api/webhooks/paystack')
+      ) {
+        req.rawBody = Buffer.from(buf);
       }
     },
   })
@@ -664,87 +681,983 @@ app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
 });
 
 // ──────────────────────────────────────────────────────────────────────────
-// Server-Side Order Creation Preview (Fee calculated strictly from DB zone!)
-// Online payment verification/Paystack init connects in Phase 3
+// Phase 3: Server-Side Pricing, Order Creation, Paystack Init/Verify/Webhook & Tracking
 // ──────────────────────────────────────────────────────────────────────────
+interface OrderLineInput {
+  menuItemId?: number | string;
+  slug?: string;
+  quantity?: number;
+  modifiers?: Array<{ optionId?: string; groupId?: string; groupName?: string; label?: string }>;
+  specialInstructions?: string;
+}
+
+interface ComputedOrderLine {
+  menuItemId: number;
+  itemNameSnapshot: string;
+  unitPriceKobo: number;
+  modifiersJson: string;
+  modifiersTotalKobo: number;
+  quantity: number;
+  lineTotalKobo: number;
+  specialInstructions: string;
+}
+
+async function computeServerOrderPricing(input: {
+  fulfillment: unknown;
+  deliveryZoneId: unknown;
+  paymentMethod: unknown;
+  promoCode?: unknown;
+  lines: unknown;
+}): Promise<
+  | {
+      ok: true;
+      fulfillment: 'delivery' | 'pickup';
+      paymentMethod: 'paystack' | 'cod' | 'pay_on_pickup';
+      deliveryZoneId: number | null;
+      zoneName: string | null;
+      subtotalKobo: number;
+      deliveryFeeKobo: number;
+      discountKobo: number;
+      taxKobo: number;
+      totalKobo: number;
+      appliedPromo: { id: number; code: string } | null;
+      promoMessage: string | null;
+      computedLines: ComputedOrderLine[];
+      paystackConfigured: boolean;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const { fulfillment, deliveryZoneId, paymentMethod, promoCode, lines } = input;
+  if (fulfillment !== 'delivery' && fulfillment !== 'pickup') {
+    return { ok: false, status: 400, error: 'Choose delivery or pickup.' };
+  }
+  if (
+    paymentMethod !== 'paystack' &&
+    paymentMethod !== 'cod' &&
+    paymentMethod !== 'pay_on_pickup'
+  ) {
+    return { ok: false, status: 400, error: 'Choose a valid payment method.' };
+  }
+  if (fulfillment === 'delivery' && paymentMethod === 'pay_on_pickup') {
+    return { ok: false, status: 400, error: 'Pay on pickup is only available for pickup orders.' };
+  }
+  if (fulfillment === 'pickup' && paymentMethod === 'cod') {
+    return { ok: false, status: 400, error: 'Cash on delivery is only available for delivery orders.' };
+  }
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return { ok: false, status: 400, error: 'Your bag is empty.' };
+  }
+  if (lines.length > 40) {
+    return { ok: false, status: 400, error: 'Too many line items in a single order.' };
+  }
+
+  await ensureSeedDataOnce();
+  const [settings] = await db.select().from(siteSettings).limit(1);
+  if (paymentMethod === 'paystack' && settings && !settings.paystackEnabled) {
+    return { ok: false, status: 400, error: 'Online Paystack payment is currently disabled.' };
+  }
+  if (paymentMethod === 'cod' && settings && !settings.codEnabled) {
+    return { ok: false, status: 400, error: 'Cash on delivery is currently disabled.' };
+  }
+  if (paymentMethod === 'pay_on_pickup' && settings && !settings.payOnPickupEnabled) {
+    return { ok: false, status: 400, error: 'Pay on pickup is currently disabled.' };
+  }
+
+  let deliveryFeeKobo = 0;
+  let zoneName: string | null = null;
+  let resolvedZoneId: number | null = null;
+  if (fulfillment === 'delivery') {
+    const zId = Number(deliveryZoneId);
+    if (!Number.isInteger(zId) || zId <= 0) {
+      return { ok: false, status: 400, error: 'Select a valid delivery zone or choose pickup.' };
+    }
+    const [zone] = await db
+      .select()
+      .from(deliveryZones)
+      .where(and(eq(deliveryZones.id, zId), eq(deliveryZones.isActive, true)))
+      .limit(1);
+    if (!zone) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Selected area is not covered for delivery. Please choose pickup.',
+      };
+    }
+    deliveryFeeKobo = zone.feeKobo;
+    zoneName = zone.name;
+    resolvedZoneId = zone.id;
+  }
+
+  const rawLines = lines as OrderLineInput[];
+  const requestedIds = rawLines
+    .map((l) => Number(l.menuItemId))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  const requestedSlugs = rawLines
+    .map((l) => (typeof l.slug === 'string' ? l.slug.trim() : ''))
+    .filter(Boolean);
+
+  const [byIdRows, bySlugRows] = await Promise.all([
+    requestedIds.length > 0
+      ? db.select().from(menuItems).where(inArray(menuItems.id, requestedIds))
+      : Promise.resolve([]),
+    requestedSlugs.length > 0
+      ? db.select().from(menuItems).where(inArray(menuItems.slug, requestedSlugs))
+      : Promise.resolve([]),
+  ]);
+
+  const itemById = new Map(byIdRows.map((i) => [i.id, i]));
+  const itemBySlug = new Map(bySlugRows.map((i) => [i.slug, i]));
+
+  const computedLines: ComputedOrderLine[] = [];
+  let subtotalKobo = 0;
+
+  for (const line of rawLines) {
+    const numId = Number(line.menuItemId);
+    const dbItem =
+      (Number.isInteger(numId) && numId > 0 ? itemById.get(numId) : undefined) ||
+      (typeof line.slug === 'string' ? itemBySlug.get(line.slug.trim()) : undefined);
+
+    if (!dbItem || !dbItem.isAvailable) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'One or more items in your bag are currently unavailable. Please review your bag.',
+      };
+    }
+
+    const qty = Math.floor(Number(line.quantity));
+    if (!Number.isFinite(qty) || qty < 1 || qty > 20) {
+      return { ok: false, status: 400, error: 'Each item quantity must be between 1 and 20.' };
+    }
+
+    // Recompute modifier prices strictly from server allowlist — never trust client deltas
+    const safeModifiers: Array<{ optionId: string; label: string; priceDeltaKobo: number }> = [];
+    let modifiersTotalKobo = 0;
+    if (Array.isArray(line.modifiers)) {
+      for (const m of line.modifiers.slice(0, 12)) {
+        const optId = typeof m?.optionId === 'string' ? m.optionId.trim() : '';
+        const allowed = SERVER_MODIFIER_DELTAS_KOBO[optId];
+        if (allowed) {
+          safeModifiers.push({
+            optionId: optId,
+            label: allowed.label,
+            priceDeltaKobo: allowed.priceDeltaKobo,
+          });
+          modifiersTotalKobo += allowed.priceDeltaKobo;
+        }
+      }
+    }
+
+    const lineTotalKobo = (dbItem.priceKobo + modifiersTotalKobo) * qty;
+    subtotalKobo += lineTotalKobo;
+    computedLines.push({
+      menuItemId: dbItem.id,
+      itemNameSnapshot: dbItem.name,
+      unitPriceKobo: dbItem.priceKobo,
+      modifiersJson: JSON.stringify(safeModifiers),
+      modifiersTotalKobo,
+      quantity: qty,
+      lineTotalKobo,
+      specialInstructions: String(line.specialInstructions ?? '').trim().slice(0, 300),
+    });
+  }
+
+  // Server-side promo code validation against promo_codes table
+  let discountKobo = 0;
+  let appliedPromo: { id: number; code: string } | null = null;
+  let promoMessage: string | null = null;
+  const cleanCode = typeof promoCode === 'string' ? promoCode.trim().toUpperCase() : '';
+  if (cleanCode) {
+    const [promo] = await db
+      .select()
+      .from(promoCodes)
+      .where(and(eq(promoCodes.code, cleanCode), eq(promoCodes.isActive, true)))
+      .limit(1);
+
+    if (!promo) {
+      promoMessage = 'Promo code not found or inactive.';
+    } else if (promo.usageLimit !== null && promo.usedCount >= promo.usageLimit) {
+      promoMessage = 'This promo code has reached its usage limit.';
+    } else if (subtotalKobo < promo.minSubtotalKobo) {
+      promoMessage = `Requires a minimum subtotal of ₦${(promo.minSubtotalKobo / 100).toLocaleString('en-NG')}.`;
+    } else {
+      const rawDiscount =
+        promo.discountType === 'percent'
+          ? Math.round((subtotalKobo * Math.max(0, Math.min(100, promo.value))) / 100)
+          : Math.max(0, promo.value);
+      discountKobo =
+        promo.maxDiscountKobo !== null
+          ? Math.min(rawDiscount, promo.maxDiscountKobo)
+          : rawDiscount;
+      discountKobo = Math.min(discountKobo, subtotalKobo);
+      appliedPromo = { id: promo.id, code: promo.code };
+      promoMessage = `Promo ${promo.code} applied on server.`;
+    }
+  }
+
+  const taxRateBps = settings?.taxRateBps ?? 0;
+  const taxableBase = Math.max(0, subtotalKobo - discountKobo);
+  const taxKobo = taxRateBps > 0 ? Math.round((taxableBase * taxRateBps) / 10000) : 0;
+  const totalKobo = Math.max(0, subtotalKobo + deliveryFeeKobo - discountKobo + taxKobo);
+
+  return {
+    ok: true,
+    fulfillment,
+    paymentMethod,
+    deliveryZoneId: resolvedZoneId,
+    zoneName,
+    subtotalKobo,
+    deliveryFeeKobo,
+    discountKobo,
+    taxKobo,
+    totalKobo,
+    appliedPromo,
+    promoMessage,
+    computedLines,
+    paystackConfigured: Boolean(getPaystackSecretKey()),
+  };
+}
+
+async function sendBackgroundPushSafely(tasks: Promise<void>[]): Promise<void> {
+  if (tasks.length === 0) return;
+  if (IS_VERCEL) {
+    await Promise.race([
+      Promise.allSettled(tasks),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  } else {
+    void Promise.allSettled(tasks);
+  }
+}
+
+async function finalizeVerifiedPaystackPayment(params: {
+  order: typeof orders.$inferSelect;
+  txData: {
+    id?: number;
+    status: string;
+    reference: string;
+    amount: number;
+    currency: string;
+  };
+  verifiedVia: 'webhook' | 'verify_api';
+  providerEventId: string;
+  eventType: string;
+  rawPayloadJson: string;
+}): Promise<{ ok: true; alreadyPaid: boolean; order: typeof orders.$inferSelect } | { ok: false; error: string }> {
+  const { order, txData, verifiedVia, providerEventId, eventType, rawPayloadJson } = params;
+
+  if (txData.status !== 'success') {
+    return { ok: false, error: `Transaction status is ${txData.status}.` };
+  }
+  if (String(txData.currency || '').toUpperCase() !== 'NGN') {
+    return { ok: false, error: 'Payment currency mismatch.' };
+  }
+  if (Math.round(Number(txData.amount)) !== order.totalKobo) {
+    return { ok: false, error: 'Payment amount mismatch.' };
+  }
+  if (txData.reference !== order.paystackReference) {
+    return { ok: false, error: 'Payment reference mismatch.' };
+  }
+
+  let becamePaidNow = false;
+  let updatedOrder = order;
+
+  await db.transaction(async (tx) => {
+    await tx
+      .insert(paymentEvents)
+      .values({
+        orderId: order.id,
+        paystackReference: txData.reference,
+        providerEventId,
+        eventType,
+        amountKobo: Math.round(Number(txData.amount)),
+        currency: 'NGN',
+        status: 'success',
+        verifiedVia,
+        rawPayloadJson: rawPayloadJson.slice(0, 8000),
+      })
+      .onConflictDoNothing({ target: paymentEvents.providerEventId });
+
+    const [fresh] = await tx
+      .select()
+      .from(orders)
+      .where(eq(orders.id, order.id))
+      .limit(1);
+
+    if (!fresh) return;
+    if (fresh.paymentStatus === 'paid') {
+      updatedOrder = fresh;
+      return;
+    }
+
+    const nextStatus =
+      fresh.status === 'awaiting_payment' ? 'pending_kitchen' : fresh.status;
+    const [saved] = await tx
+      .update(orders)
+      .set({
+        paymentStatus: 'paid',
+        status: nextStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(orders.id, order.id))
+      .returning();
+
+    if (saved) {
+      updatedOrder = saved;
+      becamePaidNow = true;
+    }
+  });
+
+  if (becamePaidNow) {
+    broadcastOrderEvent('new_order', {
+      id: updatedOrder.id,
+      orderCode: updatedOrder.orderCode,
+      status: updatedOrder.status,
+    });
+    await sendBackgroundPushSafely([
+      notifyStaffAndAdmin({
+        title: 'New paid order received',
+        body: `Order ${updatedOrder.orderCode} is verified paid and ready for the kitchen.`,
+        url: '/admin',
+        tag: `staff-order-${updatedOrder.orderCode}`,
+      }),
+      notifyOrderCustomer(updatedOrder.orderCode, 'payment confirmed — sent to kitchen'),
+    ]);
+  }
+
+  return { ok: true, alreadyPaid: !becamePaidNow, order: updatedOrder };
+}
+
+function serializePublicOrder(o: typeof orders.$inferSelect) {
+  return {
+    id: o.id,
+    orderCode: o.orderCode,
+    fulfillment: o.fulfillment,
+    status: o.status,
+    paymentMethod: o.paymentMethod,
+    paymentStatus: o.paymentStatus,
+    refundStatus: o.refundStatus,
+    subtotalKobo: o.subtotalKobo,
+    deliveryFeeKobo: o.deliveryFeeKobo,
+    discountKobo: o.discountKobo,
+    taxKobo: o.taxKobo,
+    totalKobo: o.totalKobo,
+    paystackReference: o.paystackReference,
+    canRetryPayment:
+      o.paymentMethod === 'paystack' &&
+      o.paymentStatus !== 'paid' &&
+      o.paymentStatus !== 'refunded' &&
+      o.status !== 'cancelled' &&
+      o.status !== 'rejected',
+    createdAt: o.createdAt,
+    updatedAt: o.updatedAt,
+  };
+}
+
 app.post('/api/orders/preview', async (req, res) => {
   try {
-    const { fulfillment, deliveryZoneId, paymentMethod, lines } = req.body ?? {};
-    if (fulfillment !== 'delivery' && fulfillment !== 'pickup') {
-      res.status(400).json({ error: 'Choose delivery or pickup.' });
+    const result = await computeServerOrderPricing({
+      fulfillment: req.body?.fulfillment,
+      deliveryZoneId: req.body?.deliveryZoneId,
+      paymentMethod: req.body?.paymentMethod,
+      promoCode: req.body?.promoCode,
+      lines: req.body?.lines,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
-    if (!Array.isArray(lines) || lines.length === 0) {
-      res.status(400).json({ error: 'Cart is empty.' });
-      return;
-    }
-
-    const [settings] = await db.select().from(siteSettings).limit(1);
-    if (paymentMethod === 'paystack' && settings && !settings.paystackEnabled) {
-      res.status(400).json({ error: 'Online Paystack payment is currently disabled.' });
-      return;
-    }
-    if (paymentMethod === 'cod' && settings && !settings.codEnabled) {
-      res.status(400).json({ error: 'Cash on delivery is currently disabled.' });
-      return;
-    }
-    if (paymentMethod === 'pay_on_pickup' && settings && !settings.payOnPickupEnabled) {
-      res.status(400).json({ error: 'Pay on pickup is currently disabled.' });
-      return;
-    }
-
-    let deliveryFeeKobo = 0;
-    let zoneName: string | null = null;
-    if (fulfillment === 'delivery') {
-      const zId = Number(deliveryZoneId);
-      if (!Number.isInteger(zId) || zId <= 0) {
-        res.status(400).json({ error: 'Select a valid delivery zone or choose pickup.' });
-        return;
-      }
-      const [zone] = await db
-        .select()
-        .from(deliveryZones)
-        .where(and(eq(deliveryZones.id, zId), eq(deliveryZones.isActive, true)))
-        .limit(1);
-      if (!zone) {
-        res.status(400).json({
-          error: 'Selected area is not covered for delivery. Please choose pickup.',
-        });
-        return;
-      }
-      deliveryFeeKobo = zone.feeKobo;
-      zoneName = zone.name;
-    }
-
-    const requestedIds = lines
-      .map((l: { menuItemId?: number }) => Number(l.menuItemId))
-      .filter((n) => Number.isInteger(n) && n > 0);
-    const dbItems =
-      requestedIds.length > 0
-        ? await db.select().from(menuItems).where(inArray(menuItems.id, requestedIds))
-        : [];
-    const itemMap = new Map(dbItems.map((i) => [i.id, i]));
-
-    let subtotalKobo = 0;
-    for (const line of lines as Array<{ menuItemId?: number; quantity?: number }>) {
-      const dbItem = itemMap.get(Number(line.menuItemId));
-      const qty = Math.max(1, Math.min(20, Math.floor(Number(line.quantity) || 1)));
-      if (dbItem && dbItem.isAvailable) {
-        subtotalKobo += dbItem.priceKobo * qty;
-      }
-    }
-
-    const totalKobo = subtotalKobo + deliveryFeeKobo;
     res.json({
-      subtotalKobo,
-      deliveryFeeKobo,
-      zoneName,
-      totalKobo,
+      subtotalKobo: result.subtotalKobo,
+      deliveryFeeKobo: result.deliveryFeeKobo,
+      discountKobo: result.discountKobo,
+      taxKobo: result.taxKobo,
+      zoneName: result.zoneName,
+      appliedPromoCode: result.appliedPromo?.code ?? null,
+      promoMessage: result.promoMessage,
+      totalKobo: result.totalKobo,
+      paystackConfigured: result.paystackConfigured,
       currency: 'NGN',
     });
   } catch (err) {
     console.error('Order preview error:', err);
     res.status(500).json({ error: 'Failed to calculate totals.' });
+  }
+});
+
+app.post('/api/orders', async (req, res) => {
+  try {
+    const guestName = String(req.body?.guestName ?? '').trim().slice(0, 120);
+    const guestPhone = String(req.body?.guestPhone ?? '').trim().slice(0, 40);
+    const guestEmail = String(req.body?.guestEmail ?? '').trim().toLowerCase().slice(0, 160);
+    const streetAddress = String(req.body?.streetAddress ?? '').trim().slice(0, 240);
+    const landmark = String(req.body?.landmark ?? '').trim().slice(0, 200);
+    const deliveryInstructions = String(req.body?.deliveryInstructions ?? '').trim().slice(0, 350);
+
+    if (!guestName || !guestPhone || normalizePhoneDigits(guestPhone).length < 7) {
+      res.status(400).json({ error: 'Please provide your full name and a valid phone number.' });
+      return;
+    }
+
+    const priced = await computeServerOrderPricing({
+      fulfillment: req.body?.fulfillment,
+      deliveryZoneId: req.body?.deliveryZoneId,
+      paymentMethod: req.body?.paymentMethod,
+      promoCode: req.body?.promoCode,
+      lines: req.body?.lines,
+    });
+    if (!priced.ok) {
+      res.status(priced.status).json({ error: priced.error });
+      return;
+    }
+
+    if (priced.fulfillment === 'delivery' && (!streetAddress || !landmark)) {
+      res.status(400).json({ error: 'Please enter both your street address and a nearby landmark.' });
+      return;
+    }
+
+    if (priced.paymentMethod === 'paystack') {
+      if (!guestEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestEmail)) {
+        res.status(400).json({
+          error: 'A valid email address is required for Paystack payment receipts.',
+        });
+        return;
+      }
+      if (priced.totalKobo <= 0) {
+        res.status(400).json({ error: 'Order total must be greater than zero for online payment.' });
+        return;
+      }
+      if (!priced.paystackConfigured) {
+        res.status(503).json({
+          error:
+            'Paystack online payment is not configured on this server yet. Please choose Cash on Delivery or Pay on Pickup.',
+        });
+        return;
+      }
+    }
+
+    let gpsLat: number | null = null;
+    let gpsLng: number | null = null;
+    if (req.body?.gpsLat !== undefined && req.body?.gpsLat !== null && req.body?.gpsLat !== '') {
+      const lat = Number(req.body.gpsLat);
+      if (Number.isFinite(lat) && lat >= -90 && lat <= 90) gpsLat = lat;
+    }
+    if (req.body?.gpsLng !== undefined && req.body?.gpsLng !== null && req.body?.gpsLng !== '') {
+      const lng = Number(req.body.gpsLng);
+      if (Number.isFinite(lng) && lng >= -180 && lng <= 180) gpsLng = lng;
+    }
+
+    const orderCode = generateOrderCode();
+    const isOnline = priced.paymentMethod === 'paystack';
+    const paystackReference = isOnline ? generatePaystackReference(orderCode) : null;
+
+    const createdOrder = await db.transaction(async (tx) => {
+      if (priced.appliedPromo) {
+        await tx
+          .update(promoCodes)
+          .set({ usedCount: sql`${promoCodes.usedCount} + 1` })
+          .where(
+            and(
+              eq(promoCodes.id, priced.appliedPromo.id),
+              sql`(${promoCodes.usageLimit} IS NULL OR ${promoCodes.usedCount} < ${promoCodes.usageLimit})`
+            )
+          );
+      }
+
+      const [order] = await tx
+        .insert(orders)
+        .values({
+          orderCode,
+          guestName,
+          guestPhone,
+          guestEmail: guestEmail || null,
+          fulfillment: priced.fulfillment,
+          deliveryZoneId: priced.deliveryZoneId,
+          streetAddress: priced.fulfillment === 'delivery' ? streetAddress : null,
+          landmark: priced.fulfillment === 'delivery' ? landmark : null,
+          gpsLat: priced.fulfillment === 'delivery' ? gpsLat : null,
+          gpsLng: priced.fulfillment === 'delivery' ? gpsLng : null,
+          deliveryInstructions:
+            priced.fulfillment === 'delivery' && deliveryInstructions
+              ? deliveryInstructions
+              : null,
+          subtotalKobo: priced.subtotalKobo,
+          deliveryFeeKobo: priced.deliveryFeeKobo,
+          discountKobo: priced.discountKobo,
+          taxKobo: priced.taxKobo,
+          totalKobo: priced.totalKobo,
+          paymentMethod: priced.paymentMethod,
+          paymentStatus: 'pending',
+          paystackReference,
+          refundStatus: 'none',
+          // Online payment orders stay hidden from the kitchen until verified paid
+          status: isOnline ? 'awaiting_payment' : 'pending_kitchen',
+        })
+        .returning();
+
+      await tx.insert(orderItems).values(
+        priced.computedLines.map((line) => ({
+          orderId: order.id,
+          menuItemId: line.menuItemId,
+          itemNameSnapshot: line.itemNameSnapshot,
+          unitPriceKobo: line.unitPriceKobo,
+          modifiersJson: line.modifiersJson,
+          modifiersTotalKobo: line.modifiersTotalKobo,
+          quantity: line.quantity,
+          lineTotalKobo: line.lineTotalKobo,
+          specialInstructions: line.specialInstructions,
+        }))
+      );
+
+      return order;
+    });
+
+    if (isOnline && paystackReference) {
+      const secretKey = getPaystackSecretKey()!;
+      const callbackUrl = `${resolveAppOrigin(req)}/?payment=verify&reference=${encodeURIComponent(
+        paystackReference
+      )}&order=${encodeURIComponent(createdOrder.orderCode)}`;
+
+      const init = await initializePaystackTransaction({
+        secretKey,
+        email: guestEmail,
+        amountKobo: createdOrder.totalKobo,
+        reference: paystackReference,
+        callbackUrl,
+        metadata: {
+          orderId: createdOrder.id,
+          orderCode: createdOrder.orderCode,
+          fulfillment: createdOrder.fulfillment,
+        },
+      });
+
+      if (!init.ok) {
+        await db
+          .update(orders)
+          .set({ paymentStatus: 'failed', status: 'cancelled', updatedAt: new Date() })
+          .where(eq(orders.id, createdOrder.id));
+        res.status(502).json({ error: init.error });
+        return;
+      }
+
+      res.status(201).json({
+        order: serializePublicOrder(createdOrder),
+        payment: init.data,
+      });
+      return;
+    }
+
+    // COD / Pay on Pickup goes straight to kitchen immediately
+    broadcastOrderEvent('new_order', {
+      id: createdOrder.id,
+      orderCode: createdOrder.orderCode,
+      status: createdOrder.status,
+    });
+    await sendBackgroundPushSafely([
+      notifyStaffAndAdmin({
+        title: 'New order received',
+        body: `Order ${createdOrder.orderCode} (${priced.paymentMethod.replace(/_/g, ' ')}) is awaiting kitchen review.`,
+        url: '/admin',
+        tag: `staff-order-${createdOrder.orderCode}`,
+      }),
+    ]);
+
+    res.status(201).json({ order: serializePublicOrder(createdOrder) });
+  } catch (err) {
+    console.error('Create order failed:', err);
+    res.status(500).json({ error: 'Unable to submit order right now.' });
+  }
+});
+
+async function handleVerifyPaystack(referenceInput: string, res: Response): Promise<void> {
+  const reference = referenceInput.trim();
+  if (!reference || reference.length < 6) {
+    res.status(400).json({ error: 'Valid payment reference is required.' });
+    return;
+  }
+
+  const secretKey = getPaystackSecretKey();
+  if (!secretKey) {
+    res.status(503).json({ error: 'Paystack verification is not configured on this server.' });
+    return;
+  }
+
+  const [order] = await db
+    .select()
+    .from(orders)
+    .where(eq(orders.paystackReference, reference))
+    .limit(1);
+
+  if (!order) {
+    res.status(404).json({ error: 'Order for this payment reference was not found.' });
+    return;
+  }
+
+  if (order.paymentStatus === 'paid') {
+    res.json({ ok: true, paid: true, status: 'success', order: serializePublicOrder(order) });
+    return;
+  }
+
+  const verify = await verifyPaystackTransaction({ secretKey, reference });
+  if (!verify.ok) {
+    res.status(502).json({ error: verify.error, order: serializePublicOrder(order) });
+    return;
+  }
+
+  const txData = verify.data;
+  if (txData.status === 'success') {
+    const providerEventId = txData.id
+      ? `ps_verify_${txData.id}`
+      : `ps_verify_ref_${txData.reference}`;
+    const finalized = await finalizeVerifiedPaystackPayment({
+      order,
+      txData,
+      verifiedVia: 'verify_api',
+      providerEventId,
+      eventType: 'charge.success',
+      rawPayloadJson: verify.rawJson,
+    });
+    if (!finalized.ok) {
+      res.status(400).json({
+        ok: false,
+        paid: false,
+        error: finalized.error,
+        order: serializePublicOrder(order),
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      paid: true,
+      status: 'success',
+      order: serializePublicOrder(finalized.order),
+    });
+    return;
+  }
+
+  // Record failed/abandoned attempts without touching already-paid orders
+  if (['failed', 'abandoned', 'reversed'].includes(txData.status)) {
+    const failEventId = txData.id
+      ? `ps_verify_fail_${txData.id}`
+      : `ps_verify_fail_ref_${txData.reference}`;
+    await db.transaction(async (tx) => {
+      await tx
+        .insert(paymentEvents)
+        .values({
+          orderId: order.id,
+          paystackReference: reference,
+          providerEventId: failEventId,
+          eventType: `charge.${txData.status}`,
+          amountKobo: Math.round(Number(txData.amount) || 0),
+          currency: String(txData.currency || 'NGN').toUpperCase(),
+          status: txData.status,
+          verifiedVia: 'verify_api',
+          rawPayloadJson: verify.rawJson.slice(0, 8000),
+        })
+        .onConflictDoNothing({ target: paymentEvents.providerEventId });
+
+      await tx
+        .update(orders)
+        .set({ paymentStatus: 'failed', updatedAt: new Date() })
+        .where(and(eq(orders.id, order.id), ne(orders.paymentStatus, 'paid')));
+    });
+
+    const [fresh] = await db.select().from(orders).where(eq(orders.id, order.id)).limit(1);
+    res.json({
+      ok: true,
+      paid: false,
+      status: txData.status,
+      order: serializePublicOrder(fresh ?? order),
+    });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    paid: false,
+    status: txData.status,
+    order: serializePublicOrder(order),
+  });
+}
+
+app.get('/api/payments/paystack/verify', async (req, res) => {
+  try {
+    await handleVerifyPaystack(String(req.query.reference ?? ''), res);
+  } catch (err) {
+    console.error('Paystack GET verify error:', err);
+    res.status(500).json({ error: 'Unable to verify payment.' });
+  }
+});
+
+app.post('/api/payments/paystack/verify', async (req, res) => {
+  try {
+    await handleVerifyPaystack(String(req.body?.reference ?? ''), res);
+  } catch (err) {
+    console.error('Paystack POST verify error:', err);
+    res.status(500).json({ error: 'Unable to verify payment.' });
+  }
+});
+
+app.post('/api/payments/paystack/retry', async (req, res) => {
+  try {
+    const reference = String(req.body?.reference ?? '').trim();
+    const orderCode = String(req.body?.orderCode ?? '').trim().toUpperCase();
+    const phone = String(req.body?.phone ?? '').trim();
+
+    const secretKey = getPaystackSecretKey();
+    if (!secretKey) {
+      res.status(503).json({ error: 'Paystack payment is not configured on this server.' });
+      return;
+    }
+
+    let order: typeof orders.$inferSelect | undefined;
+    if (reference) {
+      [order] = await db
+        .select()
+        .from(orders)
+        .where(eq(orders.paystackReference, reference))
+        .limit(1);
+    } else if (orderCode && phone) {
+      const [found] = await db
+        .select()
+        .from(orders)
+        .where(eq(orders.orderCode, orderCode))
+        .limit(1);
+      if (
+        found &&
+        normalizePhoneDigits(found.guestPhone).slice(-7) ===
+          normalizePhoneDigits(phone).slice(-7)
+      ) {
+        order = found;
+      }
+    }
+
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    if (order.paymentMethod !== 'paystack') {
+      res.status(400).json({ error: 'This order does not use online Paystack payment.' });
+      return;
+    }
+    if (order.paymentStatus === 'paid') {
+      res.json({ alreadyPaid: true, order: serializePublicOrder(order) });
+      return;
+    }
+    if (order.status === 'cancelled' || order.status === 'rejected') {
+      res.status(400).json({ error: 'This order can no longer be paid.' });
+      return;
+    }
+    if (!order.guestEmail) {
+      res.status(400).json({ error: 'Order has no email address for Paystack retry.' });
+      return;
+    }
+
+    const newReference = generatePaystackReference(order.orderCode);
+    const callbackUrl = `${resolveAppOrigin(req)}/?payment=verify&reference=${encodeURIComponent(
+      newReference
+    )}&order=${encodeURIComponent(order.orderCode)}`;
+
+    const init = await initializePaystackTransaction({
+      secretKey,
+      email: order.guestEmail,
+      amountKobo: order.totalKobo,
+      reference: newReference,
+      callbackUrl,
+      metadata: {
+        orderId: order.id,
+        orderCode: order.orderCode,
+        retry: true,
+      },
+    });
+    if (!init.ok) {
+      res.status(502).json({ error: init.error });
+      return;
+    }
+
+    const [updated] = await db
+      .update(orders)
+      .set({
+        paystackReference: newReference,
+        paymentStatus: 'pending',
+        status: 'awaiting_payment',
+        updatedAt: new Date(),
+      })
+      .where(and(eq(orders.id, order.id), ne(orders.paymentStatus, 'paid')))
+      .returning();
+
+    res.json({
+      order: serializePublicOrder(updated ?? order),
+      payment: init.data,
+    });
+  } catch (err) {
+    console.error('Paystack retry failed:', err);
+    res.status(500).json({ error: 'Unable to restart Paystack payment.' });
+  }
+});
+
+// Signed Paystack Webhook — verifies HMAC-SHA512 strictly against raw body bytes
+app.post('/api/webhooks/paystack', async (req: Request & { rawBody?: Buffer }, res) => {
+  const secretKey = getPaystackSecretKey();
+  if (!secretKey) {
+    res.status(503).json({ error: 'Webhook secret not configured.' });
+    return;
+  }
+
+  const rawBody = req.rawBody;
+  if (!rawBody || rawBody.length === 0) {
+    res.status(400).json({ error: 'Raw body unavailable for signature verification.' });
+    return;
+  }
+
+  const signature = req.get('x-paystack-signature');
+  if (!verifyPaystackSignature(rawBody, signature, secretKey)) {
+    res.status(401).json({ error: 'Invalid Paystack webhook signature.' });
+    return;
+  }
+
+  try {
+    const rawJson = rawBody.toString('utf8');
+    const event = JSON.parse(rawJson) as {
+      event?: string;
+      data?: {
+        id?: number;
+        reference?: string;
+        amount?: number;
+        currency?: string;
+        status?: string;
+      };
+    };
+
+    const eventType = String(event.event ?? '');
+    const data = event.data;
+    const reference = String(data?.reference ?? '').trim();
+
+    if (!reference) {
+      res.status(200).json({ received: true });
+      return;
+    }
+
+    const [order] = await db
+      .select()
+      .from(orders)
+      .where(eq(orders.paystackReference, reference))
+      .limit(1);
+
+    if (!order) {
+      // Acknowledge cleanly so Paystack does not retry forever for unrelated references
+      res.status(200).json({ received: true });
+      return;
+    }
+
+    const providerEventId = data?.id
+      ? `ps_wh_${eventType}_${data.id}`
+      : `ps_wh_${eventType}_${reference}`;
+
+    if (eventType === 'charge.success' && data) {
+      const finalized = await finalizeVerifiedPaystackPayment({
+        order,
+        txData: {
+          id: data.id,
+          status: data.status || 'success',
+          reference,
+          amount: Number(data.amount),
+          currency: String(data.currency || 'NGN'),
+        },
+        verifiedVia: 'webhook',
+        providerEventId,
+        eventType,
+        rawPayloadJson: rawJson,
+      });
+      if (!finalized.ok) {
+        console.error('Webhook amount/currency check failed:', finalized.error, order.orderCode);
+      }
+    } else if (eventType === 'charge.failed' && data) {
+      await db.transaction(async (tx) => {
+        await tx
+          .insert(paymentEvents)
+          .values({
+            orderId: order.id,
+            paystackReference: reference,
+            providerEventId,
+            eventType,
+            amountKobo: Math.round(Number(data.amount) || 0),
+            currency: String(data.currency || 'NGN').toUpperCase(),
+            status: 'failed',
+            verifiedVia: 'webhook',
+            rawPayloadJson: rawJson.slice(0, 8000),
+          })
+          .onConflictDoNothing({ target: paymentEvents.providerEventId });
+
+        await tx
+          .update(orders)
+          .set({ paymentStatus: 'failed', updatedAt: new Date() })
+          .where(and(eq(orders.id, order.id), ne(orders.paymentStatus, 'paid')));
+      });
+    }
+
+    res.status(200).json({ received: true });
+  } catch (err) {
+    console.error('Paystack webhook handling failed:', err);
+    res.status(500).json({ error: 'Webhook processing error.' });
+  }
+});
+
+// Guest order tracking by Order Code + Phone (rate-limited, non-sensitive output)
+app.post('/api/orders/track', async (req, res) => {
+  const ip = req.ip || 'unknown';
+  const orderCode = String(req.body?.orderCode ?? '').trim().toUpperCase();
+  const phone = String(req.body?.phone ?? '').trim();
+  const rateKey = `track:${ip}:${orderCode}`;
+  const limit = checkLoginRateLimit(rateKey);
+  if (!limit.allowed) {
+    res.status(429).json({
+      error: `Too many lookup attempts. Please wait ${limit.retryAfterSec}s.`,
+    });
+    return;
+  }
+
+  const phoneDigits = normalizePhoneDigits(phone);
+  if (!orderCode || phoneDigits.length < 7) {
+    res.status(400).json({ error: 'Enter your order code and phone number.' });
+    return;
+  }
+
+  try {
+    const [order] = await db
+      .select()
+      .from(orders)
+      .where(eq(orders.orderCode, orderCode))
+      .limit(1);
+
+    if (
+      !order ||
+      normalizePhoneDigits(order.guestPhone).slice(-7) !== phoneDigits.slice(-7)
+    ) {
+      recordFailedLogin(rateKey);
+      res.status(404).json({ error: 'No matching order found for that code and phone number.' });
+      return;
+    }
+
+    clearFailedLogins(rateKey);
+    const items = await db
+      .select({
+        name: orderItems.itemNameSnapshot,
+        quantity: orderItems.quantity,
+        lineTotalKobo: orderItems.lineTotalKobo,
+      })
+      .from(orderItems)
+      .where(eq(orderItems.orderId, order.id));
+
+    res.json({
+      order: {
+        ...serializePublicOrder(order),
+        items,
+      },
+    });
+  } catch (err) {
+    console.error('Track order failed:', err);
+    res.status(500).json({ error: 'Unable to track order right now.' });
   }
 });
 
@@ -791,6 +1704,35 @@ app.get(
         .where(ne(orders.status, 'awaiting_payment'))
         .orderBy(desc(orders.createdAt));
 
+      const orderIds = rows.map((r) => r.id);
+      const itemRows =
+        orderIds.length > 0
+          ? await db
+              .select({
+                orderId: orderItems.orderId,
+                name: orderItems.itemNameSnapshot,
+                quantity: orderItems.quantity,
+                lineTotalKobo: orderItems.lineTotalKobo,
+                specialInstructions: orderItems.specialInstructions,
+              })
+              .from(orderItems)
+              .where(inArray(orderItems.orderId, orderIds))
+          : [];
+      const itemsByOrder = new Map<
+        number,
+        Array<{ name: string; quantity: number; lineTotalKobo: number; specialInstructions: string | null }>
+      >();
+      for (const it of itemRows) {
+        const list = itemsByOrder.get(it.orderId) ?? [];
+        list.push({
+          name: it.name,
+          quantity: it.quantity,
+          lineTotalKobo: it.lineTotalKobo,
+          specialInstructions: it.specialInstructions,
+        });
+        itemsByOrder.set(it.orderId, list);
+      }
+
       const drivers = await db
         .select({
           id: users.id,
@@ -802,7 +1744,13 @@ app.get(
         .from(users)
         .where(eq(users.role, 'driver'));
 
-      res.json({ orders: rows, drivers });
+      res.json({
+        orders: rows.map((r) => ({
+          ...r,
+          items: itemsByOrder.get(r.id) ?? [],
+        })),
+        drivers,
+      });
     } catch (err) {
       console.error('Fetch admin orders failed:', err);
       res.status(500).json({ error: 'Failed to load orders.' });

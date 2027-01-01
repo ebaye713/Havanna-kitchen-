@@ -378,7 +378,7 @@ export const CURRENT_OFFER: Offer = {
     'Enjoy 10% off qualifying rice and grill orders above ₦12,000. Replace this sample promotion and discount rules from the Admin Dashboard.',
   code: 'SAMPLE10',
   validLabel: 'Sample Offer · Tue–Thu',
-  terms: 'Placeholder promo — server-side validation and expiry enforcement are added in Phase 3.',
+  terms: 'Sample promotion — promo codes are validated on the server at checkout.',
   isSample: true,
 };
 
@@ -486,7 +486,7 @@ export const FAQ_ITEMS: FaqItem[] = [
     id: 'faq-3',
     question: 'How are online payments verified?',
     answer:
-      'Beginning in Phase 3, all online payments run through Paystack and are verified strictly on the server via both the verification API and signed webhooks.',
+      'All online payments run through Paystack and are verified strictly on the server via both the verification API and signed webhooks before an order enters the kitchen.',
   },
   {
     id: 'faq-4',
