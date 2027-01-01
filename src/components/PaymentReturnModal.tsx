@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Clock, Loader2, RefreshCw, X } from 'lucide-react';
 import { formatNaira, formatOrderStatus } from '../lib/format';
 import { PushOptInCard } from './PushOptInCard';
@@ -18,96 +18,177 @@ interface PaymentReturnModalProps {
   reference: string;
   orderHint?: string | null;
   onPaid: () => void;
+  onSettled?: () => void;
   onClose: () => void;
 }
 
 type VerifyState =
-  | { kind: 'loading' }
+  | { kind: 'loading'; attempt: number }
   | { kind: 'paid'; order: VerifiedOrderSummary }
   | { kind: 'pending'; order: VerifiedOrderSummary; statusLabel: string }
   | { kind: 'failed'; order: VerifiedOrderSummary | null; message: string; statusLabel?: string }
   | { kind: 'error'; message: string };
 
+const MAX_PENDING_RETRIES = 5;
+const PENDING_RETRY_DELAY_MS = 2500;
+
 export function PaymentReturnModal({
   reference,
   orderHint,
   onPaid,
+  onSettled,
   onClose,
 }: PaymentReturnModalProps) {
-  const [state, setState] = useState<VerifyState>({ kind: 'loading' });
+  const [state, setState] = useState<VerifyState>({ kind: 'loading', attempt: 1 });
   const [retrying, setRetrying] = useState(false);
 
-  const runVerify = useCallback(async () => {
-    setState({ kind: 'loading' });
-    try {
-      const res = await fetch('/api/payments/paystack/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reference }),
-      });
-      const data = await res.json().catch(() => ({}));
+  // Keep latest callbacks in refs so the verification effect strictly depends on [reference]
+  const onPaidRef = useRef(onPaid);
+  const onSettledRef = useRef(onSettled);
+  const onCloseRef = useRef(onClose);
+  onPaidRef.current = onPaid;
+  onSettledRef.current = onSettled;
+  onCloseRef.current = onClose;
 
-      if (!res.ok) {
-        setState({
-          kind: 'failed',
-          order: data.order ?? null,
-          message:
-            data.error ||
-            'We could not verify this payment right now. If you were charged, please contact the restaurant with your order code.',
-        });
-        return;
-      }
+  // Prevent duplicate verification loops or double cart clears for the same reference
+  const verifiedRef = useRef<string | null>(null);
+  const clearedCartRef = useRef(false);
+  const settledRef = useRef(false);
+  const cancelledRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
 
-      if (data.paid && data.order) {
-        onPaid();
-        setState({ kind: 'paid', order: data.order });
-        return;
-      }
-
-      const rawStatus = String(data.status || 'pending').toLowerCase();
-      if (['failed', 'abandoned', 'reversed'].includes(rawStatus) && data.order) {
-        setState({
-          kind: 'failed',
-          order: data.order,
-          statusLabel: rawStatus,
-          message:
-            rawStatus === 'abandoned'
-              ? 'Payment was cancelled before completion. No charge was confirmed.'
-              : rawStatus === 'reversed'
-                ? 'This payment was reversed. Your order has not been sent to the kitchen.'
-                : 'Paystack reported that the payment failed. You can retry safely below.',
-        });
-        return;
-      }
-
-      if (data.order) {
-        setState({
-          kind: 'pending',
-          order: data.order,
-          statusLabel: rawStatus,
-        });
-        return;
-      }
-
-      setState({
-        kind: 'error',
-        message: 'Order details could not be loaded for this reference.',
-      });
-    } catch {
-      setState({
-        kind: 'error',
-        message: 'Network error while verifying payment. Please tap Check Again.',
-      });
+  const clearScheduledRetry = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
-  }, [reference, onPaid]);
+  }, []);
 
+  const markSettled = useCallback(() => {
+    if (!settledRef.current) {
+      settledRef.current = true;
+      onSettledRef.current?.();
+    }
+  }, []);
+
+  const clearCartOnce = useCallback(() => {
+    if (!clearedCartRef.current) {
+      clearedCartRef.current = true;
+      onPaidRef.current();
+    }
+  }, []);
+
+  const verifyAttempt = useCallback(
+    async (attempt: number, allowPendingRetry: boolean) => {
+      clearScheduledRetry();
+      setState({ kind: 'loading', attempt });
+
+      try {
+        const res = await fetch('/api/payments/paystack/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reference }),
+        });
+        if (cancelledRef.current) return;
+
+        const data = await res.json().catch(() => ({}));
+        if (cancelledRef.current) return;
+
+        if (!res.ok) {
+          markSettled();
+          setState({
+            kind: 'failed',
+            order: data.order ?? null,
+            message:
+              data.error ||
+              'We could not verify this payment right now. If you were charged, please contact the restaurant with your order code.',
+          });
+          return;
+        }
+
+        if (data.paid && data.order) {
+          clearCartOnce();
+          markSettled();
+          setState({ kind: 'paid', order: data.order });
+          return;
+        }
+
+        const rawStatus = String(data.status || 'pending').toLowerCase();
+        if (['failed', 'abandoned', 'reversed'].includes(rawStatus) && data.order) {
+          markSettled();
+          setState({
+            kind: 'failed',
+            order: data.order,
+            statusLabel: rawStatus,
+            message:
+              rawStatus === 'abandoned'
+                ? 'Payment was cancelled before completion. No charge was confirmed.'
+                : rawStatus === 'reversed'
+                  ? 'This payment was reversed. Your order has not been sent to the kitchen.'
+                  : 'Paystack reported that the payment failed. You can retry safely below.',
+          });
+          return;
+        }
+
+        if (data.order) {
+          if (allowPendingRetry && attempt < MAX_PENDING_RETRIES) {
+            timerRef.current = window.setTimeout(() => {
+              if (!cancelledRef.current) {
+                void verifyAttempt(attempt + 1, true);
+              }
+            }, PENDING_RETRY_DELAY_MS);
+            return;
+          }
+          markSettled();
+          setState({
+            kind: 'pending',
+            order: data.order,
+            statusLabel: rawStatus,
+          });
+          return;
+        }
+
+        markSettled();
+        setState({
+          kind: 'error',
+          message: 'Order details could not be loaded for this reference.',
+        });
+      } catch {
+        if (cancelledRef.current) return;
+        markSettled();
+        setState({
+          kind: 'error',
+          message: 'Network error while verifying payment. Please tap Check again.',
+        });
+      }
+    },
+    [reference, clearScheduledRetry, clearCartOnce, markSettled]
+  );
+
+  // Verify strictly once per reference
   useEffect(() => {
-    runVerify();
-  }, [runVerify]);
+    cancelledRef.current = false;
+    if (verifiedRef.current === reference) {
+      return () => {
+        cancelledRef.current = true;
+        clearScheduledRetry();
+      };
+    }
+    verifiedRef.current = reference;
+    clearedCartRef.current = false;
+    settledRef.current = false;
+
+    void verifyAttempt(1, true);
+
+    return () => {
+      cancelledRef.current = true;
+      clearScheduledRetry();
+    };
+  }, [reference, verifyAttempt, clearScheduledRetry]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     document.addEventListener('keydown', onKey);
     document.body.style.overflow = 'hidden';
@@ -115,7 +196,11 @@ export function PaymentReturnModal({
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = '';
     };
-  }, [onClose]);
+  }, []);
+
+  const handleManualCheck = () => {
+    void verifyAttempt(1, false);
+  };
 
   const handleRetry = async () => {
     setRetrying(true);
@@ -135,7 +220,8 @@ export function PaymentReturnModal({
         return;
       }
       if (data.alreadyPaid && data.order) {
-        onPaid();
+        clearCartOnce();
+        markSettled();
         setState({ kind: 'paid', order: data.order });
         return;
       }
@@ -192,6 +278,12 @@ export function PaymentReturnModal({
               Confirming your transaction directly with Paystack
               {orderHint ? ` for order ${orderHint}` : ''}. Please don&apos;t close this window.
             </p>
+            {state.attempt > 1 && (
+              <p className="mt-2 text-xs text-[#7B6E61]">
+                Still waiting for Paystack confirmation (check {state.attempt} of{' '}
+                {MAX_PENDING_RETRIES})…
+              </p>
+            )}
           </div>
         )}
 
@@ -271,11 +363,11 @@ export function PaymentReturnModal({
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={runVerify}
+                onClick={handleManualCheck}
                 className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-md bg-[#C2521F] text-sm font-semibold text-[#F8F3EC] hover:bg-[#A64317]"
               >
                 <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                Check Again
+                Check again
               </button>
               <button
                 type="button"
@@ -335,10 +427,10 @@ export function PaymentReturnModal({
               )}
               <button
                 type="button"
-                onClick={runVerify}
+                onClick={handleManualCheck}
                 className="min-h-[44px] w-full rounded-md border border-[#DDD2C2] bg-[#FBF8F3] text-sm font-medium text-[#171412] hover:bg-[#EFE7DA]"
               >
-                Re-check Verification
+                Check again
               </button>
               <button
                 type="button"

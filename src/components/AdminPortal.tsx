@@ -183,11 +183,15 @@ export function AdminPortal({
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   const prevOrderCountRef = useRef<number | null>(null);
+  const ordersReqIdRef = useRef(0);
+  const [savingOrderId, setSavingOrderId] = useState<number | null>(null);
 
   const loadOrders = useCallback(async () => {
-    const res = await apiFetch('/api/admin/orders', {}, staffToken);
-    if (!res.ok) return;
+    const reqId = ++ordersReqIdRef.current;
+    const res = await apiFetch('/api/admin/orders', { cache: 'no-store' }, staffToken);
+    if (!res.ok || reqId !== ordersReqIdRef.current) return;
     const data = await res.json();
+    if (reqId !== ordersReqIdRef.current) return;
     const rows = (data.orders || []) as AdminOrderRow[];
     if (
       prevOrderCountRef.current !== null &&
@@ -243,18 +247,42 @@ export function AdminPortal({
 
   const updateOrder = async (id: number, payload: Record<string, unknown>) => {
     setError(null);
-    const res = await apiFetch(
-      `/api/admin/orders/${id}`,
-      { method: 'PATCH', body: JSON.stringify(payload) },
-      staffToken
-    );
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error || 'Could not update order.');
-      return;
+    setNotice(null);
+    setSavingOrderId(id);
+    // Invalidate any earlier in-flight poll so it cannot overwrite the saved status
+    ordersReqIdRef.current += 1;
+    try {
+      const res = await apiFetch(
+        `/api/admin/orders/${id}`,
+        { method: 'PATCH', cache: 'no-store', body: JSON.stringify(payload) },
+        staffToken
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || 'Could not update order.');
+        await loadOrders();
+        return;
+      }
+      if (data.order) {
+        const saved = data.order as AdminOrderRow;
+        ordersReqIdRef.current += 1;
+        setOrders((prev) =>
+          prev.map((row) =>
+            row.id === saved.id
+              ? { ...row, ...saved, items: saved.items ?? row.items }
+              : row
+          )
+        );
+        setNotice(
+          `Order ${saved.orderCode} updated to ${saved.status.replace(/_/g, ' ')}.`
+        );
+      }
+      await loadOrders();
+    } catch {
+      setError('Network error while updating order.');
+    } finally {
+      setSavingOrderId(null);
     }
-    setNotice(`Order ${data.order.orderCode} updated.`);
-    loadOrders();
   };
 
   const handleCreateMenuItem = async (e: React.FormEvent) => {
@@ -727,8 +755,14 @@ export function AdminPortal({
                       <select
                         aria-label="Update order status"
                         value={o.status}
+                        disabled={savingOrderId === o.id || o.status === 'completed'}
                         onChange={(e) => updateOrder(o.id, { status: e.target.value })}
-                        className="min-h-[38px] rounded-md border border-[#DDD2C2] bg-[#F8F3EC] px-3 text-xs font-medium"
+                        title={
+                          o.status === 'completed'
+                            ? 'Delivered orders cannot be moved back to an earlier status'
+                            : 'Change order status'
+                        }
+                        className="min-h-[38px] rounded-md border border-[#DDD2C2] bg-[#F8F3EC] px-3 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         {['pending_kitchen', 'accepted', 'preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'].map((s) => (
                           <option key={s} value={s}>

@@ -57,6 +57,15 @@ export const IS_VERCEL = Boolean(process.env['VERCEL']);
 
 export const app = express();
 app.set('trust proxy', 1);
+app.set('etag', false);
+
+// Never cache authenticated admin/driver responses on browsers, proxies, or Vercel CDN
+app.use(['/api/admin', '/api/driver'], (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
 
 // Preserve exact raw body bytes for Paystack HMAC-SHA512 webhook signature verification
 // (Works on both local Express and Vercel serverless with api.bodyParser = false)
@@ -999,12 +1008,19 @@ async function finalizeVerifiedPaystackPayment(params: {
         status: nextStatus,
         updatedAt: new Date(),
       })
-      .where(eq(orders.id, order.id))
+      .where(and(eq(orders.id, order.id), ne(orders.paymentStatus, 'paid')))
       .returning();
 
     if (saved) {
       updatedOrder = saved;
       becamePaidNow = true;
+    } else {
+      const [already] = await tx
+        .select()
+        .from(orders)
+        .where(eq(orders.id, order.id))
+        .limit(1);
+      if (already) updatedOrder = already;
     }
   });
 
@@ -1794,14 +1810,28 @@ app.patch(
         'rejected',
         'cancelled',
       ];
-      if (typeof req.body?.status === 'string' && allowedStatuses.includes(req.body.status)) {
-        patch.status = req.body.status;
-        if (req.body.status === 'completed') {
+      if (req.body?.status !== undefined) {
+        if (
+          typeof req.body.status !== 'string' ||
+          !allowedStatuses.includes(req.body.status)
+        ) {
+          res.status(400).json({ error: 'Invalid order status.' });
+          return;
+        }
+        const nextStatus = req.body.status;
+        if (existing.status === 'completed' && nextStatus !== 'completed') {
+          res.status(409).json({
+            error: 'Delivered/completed orders cannot be moved back to an earlier status.',
+          });
+          return;
+        }
+        patch.status = nextStatus;
+        if (nextStatus === 'completed' && !existing.completedAt) {
           patch.completedAt = new Date();
         }
         // Automatically flag paid online orders for refund when rejected or cancelled
         if (
-          (req.body.status === 'rejected' || req.body.status === 'cancelled') &&
+          (nextStatus === 'rejected' || nextStatus === 'cancelled') &&
           existing.paymentStatus === 'paid' &&
           existing.refundStatus === 'none'
         ) {
@@ -1909,7 +1939,17 @@ app.patch(
         }
       }
 
-      res.json({ order: updated });
+      const savedItems = await db
+        .select({
+          name: orderItems.itemNameSnapshot,
+          quantity: orderItems.quantity,
+          lineTotalKobo: orderItems.lineTotalKobo,
+          specialInstructions: orderItems.specialInstructions,
+        })
+        .from(orderItems)
+        .where(eq(orderItems.orderId, updated.id));
+
+      res.json({ order: { ...updated, items: savedItems } });
     } catch (err) {
       console.error('Order update failed:', err);
       res.status(500).json({ error: 'Failed to update order.' });
@@ -2818,6 +2858,19 @@ app.patch(
 
       const action = String(req.body?.action ?? '');
       const patch: Partial<typeof orders.$inferInsert> = { updatedAt: new Date() };
+
+      if (existing.status === 'completed') {
+        res.status(409).json({
+          error: 'Delivered orders cannot be moved back to an earlier status.',
+        });
+        return;
+      }
+      if (existing.status === 'rejected' || existing.status === 'cancelled') {
+        res.status(409).json({
+          error: 'This order is closed and can no longer be updated.',
+        });
+        return;
+      }
 
       if (action === 'picked_up') {
         patch.status = 'out_for_delivery';

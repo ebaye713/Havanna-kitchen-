@@ -256,6 +256,36 @@ export default function App() {
 
   const showToast = useCallback((message: string) => setToast(message), []);
 
+  const stripPaymentQueryParams = useCallback(() => {
+    try {
+      const url = new URL(window.location.href);
+      if (
+        !url.searchParams.has('payment') &&
+        !url.searchParams.has('reference') &&
+        !url.searchParams.has('trxref') &&
+        !url.searchParams.has('order')
+      ) {
+        return;
+      }
+      url.searchParams.delete('payment');
+      url.searchParams.delete('reference');
+      url.searchParams.delete('trxref');
+      url.searchParams.delete('order');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handlePaymentPaid = useCallback(() => {
+    setCart((prev) => (prev.length === 0 ? prev : []));
+  }, []);
+
+  const handleClosePaymentReturn = useCallback(() => {
+    stripPaymentQueryParams();
+    setPaymentReturn(null);
+  }, [stripPaymentQueryParams]);
+
   const handleNavigate = useCallback((view: AppView, nextMenuFilter?: string) => {
     setActiveView(view);
     if (nextMenuFilter) setMenuFilter(nextMenuFilter);
@@ -575,20 +605,9 @@ export default function App() {
           <PaymentReturnModal
             reference={paymentReturn.reference}
             orderHint={paymentReturn.orderHint}
-            onPaid={() => setCart([])}
-            onClose={() => {
-              setPaymentReturn(null);
-              try {
-                const url = new URL(window.location.href);
-                url.searchParams.delete('payment');
-                url.searchParams.delete('reference');
-                url.searchParams.delete('trxref');
-                url.searchParams.delete('order');
-                window.history.replaceState({}, '', url.pathname + url.search + url.hash);
-              } catch {
-                // ignore
-              }
-            }}
+            onPaid={handlePaymentPaid}
+            onSettled={stripPaymentQueryParams}
+            onClose={handleClosePaymentReturn}
           />
         )}
 
